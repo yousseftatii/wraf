@@ -116,8 +116,9 @@ def classify_change_kind(hypothesis: "Hypothesis") -> str:
     """Classify a hypothesis as a ``"code"`` or ``"hyperparameter"`` change.
 
     Deterministic and LLM-free (Part B4): a code change either ships explicit
-    file edits, requests a flag that does not exist on the unmodified repo (e.g.
-    ``rank-reg-weight``), or describes a loss/architecture edit in its text.
+    file edits or describes a loss/architecture edit in its text. (Whether a
+    proposed hyperparameter needs a NEW CLI flag is decided against the repo's
+    real argparse surface by the orchestrator, not here.)
 
     An explicit ``change_kind`` on the hypothesis (set by chat mode) wins, so a
     human-asked architecture change is routed to the coding agent even when no
@@ -125,10 +126,6 @@ def classify_change_kind(hypothesis: "Hypothesis") -> str:
     """
     if hypothesis.change_kind in ("code", "hyperparameter"):
         return hypothesis.change_kind
-    hyper = hypothesis.hyperparameters or {}
-    for key in hyper:
-        if str(key).strip().lstrip("-").replace("_", "-") == "rank-reg-weight":
-            return "code"
     if hypothesis.proposed_changes:
         return "code"
     text = f"{hypothesis.title} {hypothesis.scientific_rationale}".lower()

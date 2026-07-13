@@ -23,9 +23,13 @@ assumptions — everything task-specific lives here.
 
 ## `data`
 
+Relative paths resolve against the WRAF project root (the parent of the
+`wraf/` package), never the process CWD — see `task_loader.resolve_path`.
+
 | Field | Type | Description |
 |---|---|---|
 | `h5_path` | str | Path of the preprocessed dataset the trainer consumes. |
+| `raw_path` | str | Directory of the raw dataset the preprocessing script reads. `WRAF_RAW_DATA_PATH` (if set) overrides it. |
 | `preprocess_script` | str | Path (relative to the target repo) of the preprocessing script to shell out to. |
 | `preprocess_args` | mapping | Extra `--key value` args passed to the preprocessing script (e.g. `{version: "2022"}`). May be empty. |
 | `preprocess_check` | str | File whose existence (non-empty) means preprocessing has already run. |
@@ -36,9 +40,11 @@ assumptions — everything task-specific lives here.
 |---|---|---|
 | `architecture` | str | Model architecture name (informational; the CLI value lives in `fixed_cli`). |
 | `fixed_cli` | mapping | `flag -> value` CLI flags WRAF always passes and hypotheses may never change. Boolean `true` renders as a bare flag. |
-| `tunable_defaults` | mapping | `flag -> value` defaults for tunable flags; hypothesis hyperparameters overlay these. |
+| `tunable_defaults` | mapping | `flag -> value` defaults for tunable flags; hypothesis hyperparameters overlay these. The runner's tunable allowlist is the static base set ∪ `search_space` keys ∪ these keys, so a task can introduce a new tunable flag with no code edit. |
 | `safe_to_modify` | list[str] | Model components the coding agent may edit. |
 | `do_not_touch` | list[str] | Model components the coding agent must never edit. |
+| `loss_site_hints` | list[str] | Optional regexes marking where the training loss is computed; used by the coding agent to locate its edit target. Empty means the built-in heuristics apply. |
+| `num_classes` | int | Number of output classes for classification tasks (used by standalone experiments such as the block probe). |
 
 ## `metric`
 

@@ -47,6 +47,9 @@ class ModelSpec:
     tunable_defaults: dict
     safe_to_modify: list[str]
     do_not_touch: list[str]
+    # Optional regexes marking where the training loss is computed; empty means
+    # the coding agent falls back to its built-in heuristics.
+    loss_site_hints: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -89,6 +92,11 @@ class TaskSpec:
         if self.metric.higher_is_better:
             return value > self.metric.baseline_lora
         return value < self.metric.baseline_lora
+
+    def domain_hint(self) -> str:
+        """First line of search_context — used to ground literature queries."""
+        lines = self.search_context.strip().splitlines()
+        return lines[0].strip() if lines else ""
 
 
 def list_available_tasks() -> list[str]:
@@ -147,6 +155,7 @@ def _build_spec(payload: dict) -> TaskSpec:
             tunable_defaults=dict(model.get("tunable_defaults") or {}),
             safe_to_modify=[str(x) for x in (model.get("safe_to_modify") or [])],
             do_not_touch=[str(x) for x in (model.get("do_not_touch") or [])],
+            loss_site_hints=[str(x) for x in (model.get("loss_site_hints") or [])],
         ),
         metric=MetricSpec(
             name=str(metric.get("name", "")),

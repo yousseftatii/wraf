@@ -59,7 +59,9 @@ class Orchestrator:
         self.task_spec = task_spec
         self.mode = "chat" if str(mode).strip().lower() == "chat" else "autopilot"
         self.llm = llm or build_backend()
-        self.search = search or build_search_tool()
+        self.search = search or build_search_tool(
+            domain_hint=task_spec.domain_hint() if task_spec is not None else ""
+        )
 
         self.analyst = RepoAnalyst(
             self.repo_path,
@@ -314,13 +316,17 @@ class Orchestrator:
         """Apply an approved hypothesis to its branch.
 
         Code-change hypotheses are handed to the coding agent, which edits real
-        source files, validates, and commits on the branch. Hyperparameter/config
-        hypotheses use the existing direct file-write path. Returns False if the
-        change could not be applied (caller cleans up the branch).
+        source files, validates, and commits on the branch. A hypothesis whose
+        hyperparameters include a flag absent from the repo's argparse surface
+        is also a code change — that flag must be implemented first.
+        Hyperparameter/config hypotheses use the existing direct file-write
+        path. Returns False if the change could not be applied (caller cleans
+        up the branch).
         """
         kind = classify_change_kind(hypothesis)
-        if kind == "code" and not hypothesis.proposed_changes:
-            return self._run_coding_agent(branch, hypothesis)
+        new_flag = self._derive_new_flag(hypothesis)
+        if (kind == "code" or new_flag is not None) and not hypothesis.proposed_changes:
+            return self._run_coding_agent(branch, hypothesis, new_flag)
         try:
             self.branches.apply_changes(branch, hypothesis.proposed_changes, hypothesis)
         except BranchManagerError as exc:
@@ -331,9 +337,30 @@ class Orchestrator:
         self.ui.mark_stage("Validation", "done")
         return True
 
-    def _run_coding_agent(self, branch: str, hypothesis: Hypothesis) -> bool:
+    def _derive_new_flag(self, hypothesis: Hypothesis) -> str | None:
+        """The CLI flag a code hypothesis must introduce, or None for a pure edit.
+
+        A proposed hyperparameter key absent from the repo's real argparse
+        surface is, by definition, a flag the coding agent has to add.
+        """
+        assert self.repo_profile is not None
+        known = {
+            str(k).strip().lstrip("-").replace("_", "-")
+            for k in (self.repo_profile.training_cli or {})
+        }
+        for key in (hypothesis.hyperparameters or {}):
+            norm = str(key).strip().lstrip("-").replace("_", "-")
+            if norm and norm not in known:
+                return f"--{norm}"
+        return None
+
+    def _run_coding_agent(
+        self, branch: str, hypothesis: Hypothesis, new_flag: str | None = None
+    ) -> bool:
         """Generate, validate, and commit a real source edit for a code hypothesis."""
         self.ui.mark_stage("CodingAgent", "running")
+        if new_flag:
+            print(f"[orch] hypothesis requires a new CLI flag: {new_flag}")
         hypothesis_text = f"{hypothesis.title}\n\n{hypothesis.scientific_rationale}"
         try:
             result = apply_hypothesis(
@@ -342,6 +369,7 @@ class Orchestrator:
                 str(self.repo_path),
                 llm=self.llm,
                 task_spec=self.task_spec,
+                new_flag=new_flag,
             )
         except Exception:  # noqa: BLE001 - coding agent must never abort the loop
             print("[orch] coding agent raised:")

@@ -14,7 +14,6 @@ from typing import Protocol
 from .utils import atomic_write_json, env_optional, env_str
 
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-_DOMAIN_PREFIX = "wireless communications"
 _RATE_LIMIT_SECONDS = 1.0
 
 
@@ -31,12 +30,16 @@ class WebSearchTool(Protocol):
     def search(self, query: str, n: int = 5) -> list[SearchResult]: ...
 
 
-def _decorate_query(query: str) -> str:
-    """Make queries wireless-domain-aware by prepending domain context."""
-    lowered = query.lower()
-    if "wireless" in lowered or "channel" in lowered or "ofdm" in lowered:
+def _decorate_query(query: str, domain_hint: str = "") -> str:
+    """Ground a query in the task's domain by prepending ``domain_hint``.
+
+    With no hint the query is passed through untouched — WRAF assumes nothing
+    about the task's domain.
+    """
+    hint = (domain_hint or "").strip()
+    if not hint or hint.lower() in query.lower():
         return query
-    return f"{_DOMAIN_PREFIX} {query}"
+    return f"{hint} {query}"
 
 
 class _DuckDuckGoParser(HTMLParser):
@@ -113,13 +116,14 @@ class _RateLimited:
 class DuckDuckGoSearch:
     """Scrapes DuckDuckGo HTML results. No API key required."""
 
-    def __init__(self, timeout: float = 15.0) -> None:
+    def __init__(self, timeout: float = 15.0, domain_hint: str = "") -> None:
         self.timeout = float(timeout)
+        self.domain_hint = domain_hint
         self._limiter = _RateLimited()
 
     def search(self, query: str, n: int = 5) -> list[SearchResult]:
         self._limiter.wait()
-        decorated = _decorate_query(query)
+        decorated = _decorate_query(query, self.domain_hint)
         data = urllib.parse.urlencode({"q": decorated}).encode("utf-8")
         request = urllib.request.Request(
             "https://html.duckduckgo.com/html/",
@@ -144,14 +148,15 @@ class DuckDuckGoSearch:
 class SerpAPISearch:
     """Search via SerpAPI (used when WRAF_SERP_API_KEY is set)."""
 
-    def __init__(self, api_key: str, timeout: float = 15.0) -> None:
+    def __init__(self, api_key: str, timeout: float = 15.0, domain_hint: str = "") -> None:
         self.api_key = api_key
         self.timeout = float(timeout)
+        self.domain_hint = domain_hint
         self._limiter = _RateLimited()
 
     def search(self, query: str, n: int = 5) -> list[SearchResult]:
         self._limiter.wait()
-        decorated = _decorate_query(query)
+        decorated = _decorate_query(query, self.domain_hint)
         params = urllib.parse.urlencode(
             {"engine": "google", "q": decorated, "num": n, "api_key": self.api_key}
         )
@@ -257,15 +262,17 @@ class PerplexitySearch:
         context_size: str = "low",
         budget_usd: float = 5.0,
         timeout: float = 20.0,
+        domain_hint: str = "",
     ) -> None:
         self.api_key = api_key
         self.context_size = context_size if context_size in {"low", "medium", "high"} else "low"
         self.timeout = float(timeout)
+        self.domain_hint = domain_hint
         self._limiter = _RateLimited()
         self.cost_tracker = CostTracker(workspace, budget_usd=budget_usd)
 
     def search(self, query: str, n: int = 5) -> list[SearchResult]:
-        decorated = _decorate_query(query)
+        decorated = _decorate_query(query, self.domain_hint)
         if self.cost_tracker.over_budget():
             print(
                 f"[search] backend=perplexity budget reached "
@@ -310,19 +317,22 @@ class PerplexitySearch:
         return results
 
 
-def build_search_tool() -> WebSearchTool:
+def build_search_tool(domain_hint: str = "") -> WebSearchTool:
     """Select the literature backend from WRAF_SEARCH_BACKEND (default perplexity).
 
     perplexity -> Perplexity Search API (requires WRAF_PERPLEXITY_API_KEY).
     duckduckgo -> SerpAPI when WRAF_SERP_API_KEY is set, else key-free DDG.
     Any misconfiguration degrades gracefully to DuckDuckGo rather than crashing.
+
+    ``domain_hint`` (typically the first line of the task's search_context)
+    grounds every query in the task's domain; empty means no decoration.
     """
     backend = env_str("WRAF_SEARCH_BACKEND", "perplexity").strip().lower()
     if backend == "duckduckgo":
         api_key = env_optional("WRAF_SERP_API_KEY")
         if api_key:
-            return SerpAPISearch(api_key)
-        return DuckDuckGoSearch()
+            return SerpAPISearch(api_key, domain_hint=domain_hint)
+        return DuckDuckGoSearch(domain_hint=domain_hint)
 
     # Default: Perplexity Search API.
     api_key = env_optional("WRAF_PERPLEXITY_API_KEY")
@@ -332,7 +342,7 @@ def build_search_tool() -> WebSearchTool:
             "falling back to DuckDuckGo"
         )
         serp = env_optional("WRAF_SERP_API_KEY")
-        return SerpAPISearch(serp) if serp else DuckDuckGoSearch()
+        return SerpAPISearch(serp, domain_hint=domain_hint) if serp else DuckDuckGoSearch(domain_hint=domain_hint)
 
     context = env_str("WRAF_SEARCH_CONTEXT_SIZE", "low").strip().lower()
     try:
@@ -340,19 +350,25 @@ def build_search_tool() -> WebSearchTool:
     except ValueError:
         budget = 5.0
     workspace = env_str("WRAF_WORKSPACE", "./wraf_workspace")
-    return PerplexitySearch(api_key, workspace=workspace, context_size=context, budget_usd=budget)
+    return PerplexitySearch(
+        api_key,
+        workspace=workspace,
+        context_size=context,
+        budget_usd=budget,
+        domain_hint=domain_hint,
+    )
 
 
-def search_literature(query: str, context: str = "") -> str:
+def search_literature(query: str, context: str = "", domain_hint: str = "") -> str:
     """Canonical name for the unified search function used by both modes.
 
     Thin wrapper over call_researcher; ``context`` optionally grounds the query
     in repo specifics without bloating it.
     """
-    return call_researcher(query, repo_context=context)
+    return call_researcher(query, repo_context=context, domain_hint=domain_hint)
 
 
-def call_researcher(question: str, repo_context: str = "") -> str:
+def call_researcher(question: str, repo_context: str = "", domain_hint: str = "") -> str:
     """Tool wrapper: run one literature search and return cited findings.
 
     Thin adapter over the existing :func:`build_search_tool` backend (Perplexity /
@@ -367,7 +383,7 @@ def call_researcher(question: str, repo_context: str = "") -> str:
         # Light grounding: bias the query with a short repo hint without bloating it.
         query = f"{query} ({repo_context.strip()[:160]})"
     try:
-        results = build_search_tool().search(query, n=5)
+        results = build_search_tool(domain_hint=domain_hint).search(query, n=5)
     except Exception as exc:  # search must never crash the chat path
         return f"Literature search failed: {exc}"
     if not results:

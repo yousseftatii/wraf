@@ -180,7 +180,7 @@ def main() -> None:
         ui_state.set_mode(mode)  # pre-configured; skip the splash screen
     host = env_str("WRAF_UI_HOST", "0.0.0.0")
     port = int(env_str("WRAF_UI_PORT", "7860"))
-    serve_in_thread(ui_state, host, port)
+    serve_in_thread(ui_state, host, port, task_spec=task_spec)
     display_host = "localhost" if host in ("0.0.0.0", "127.0.0.1", "") else host
     ui_url = f"http://{display_host}:{port}"
     if env_bool("WRAF_OPEN_BROWSER", True):

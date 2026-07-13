@@ -1275,7 +1275,10 @@ def _mode_select_html() -> str:
 
 
 # ------------------ app factory ------------------
-def create_app(state: UIState) -> FastAPI:
+def create_app(state: UIState, task_spec=None) -> FastAPI:
+    """Build the FastAPI app. ``task_spec`` (a TaskSpec or None) makes the
+    assistant panel task-aware: /api/chat grounds answers in the task's domain
+    and stamps its ledger records with the task id."""
     app = FastAPI(title="WRAF", docs_url=None, redoc_url=None)
 
     @app.get("/", response_class=HTMLResponse)
@@ -1356,7 +1359,7 @@ def create_app(state: UIState) -> FastAPI:
         try:
             from .orchestrator_agent import orchestrate_chat as orchestrator_chat
 
-            result = orchestrator_chat(message, history)
+            result = orchestrator_chat(message, history, task_spec=task_spec)
         except Exception as exc:  # noqa: BLE001 - never 500 the UI
             print(f"[ui] /api/chat failed: {exc}")
             return JSONResponse(
@@ -1434,7 +1437,7 @@ def create_app(state: UIState) -> FastAPI:
     return app
 
 
-def serve_in_thread(state: UIState, host: str, port: int):
+def serve_in_thread(state: UIState, host: str, port: int, task_spec=None):
     """Start the UI server in a daemon thread; returns (thread, server).
 
     Waits briefly for the server to confirm startup so that bind failures
@@ -1444,7 +1447,7 @@ def serve_in_thread(state: UIState, host: str, port: int):
 
     import uvicorn
 
-    app = create_app(state)
+    app = create_app(state, task_spec=task_spec)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
 

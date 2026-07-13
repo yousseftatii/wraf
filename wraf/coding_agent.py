@@ -6,14 +6,15 @@ because nothing was actually edited. The coding agent edits the *target* repo
 (e.g. WavesFM), validates the change, and commits it on the already checked-out
 hypothesis branch.
 
-Scope is intentionally one proof case: add a rank-regularizer term to the
-training reconstruction/classification loss, toggled by a NEW CLI flag
-(``--rank-reg-weight``, default ``0.0`` = off / no-op). Existing runs that omit
-the flag (or pass ``0.0``) are byte-for-byte unaffected.
+The flag a code hypothesis introduces (if any) is hypothesis-derived, never
+global: the caller passes ``new_flag`` when a proposed hyperparameter is absent
+from the repo's argparse surface. New behavior is gated behind that flag with a
+no-op default, so existing runs are byte-for-byte unaffected. ``new_flag=None``
+means a pure edit with no new CLI surface.
 
 Public surface is a single function::
 
-    apply_hypothesis(hypothesis_text, config, repo_path) -> CodingResult
+    apply_hypothesis(hypothesis_text, config, repo_path, ..., new_flag) -> CodingResult
 
 Everything else is private. No new abstractions beyond what the spec requires.
 """
@@ -33,13 +34,6 @@ from .llm_backend import LLMBackend, LLMBackendError, build_backend
 from .log_bus import emit
 from .task_loader import TaskSpec
 from .utils import atomic_write_text, env_optional, env_str
-
-# The new flag this proof case introduces. Default 0.0 => no-op => old runs safe.
-_NEW_FLAG = "--rank-reg-weight"
-
-# Files that define the WRAF config contract — the coding agent must never edit
-# them, and any diff that touches an ExperimentConfig-style schema is rejected.
-_SCHEMA_SENTINELS = ("class ExperimentConfig", "ExperimentConfig(", "class Hypothesis")
 
 # Cap file content fed to the LLM (token / cost control — caveman discipline).
 _MAX_FILE_CHARS = 24_000
@@ -63,34 +57,40 @@ def apply_hypothesis(
     repo_path: str,
     llm: LLMBackend | None = None,
     task_spec: TaskSpec | None = None,
+    new_flag: str | None = None,
 ) -> CodingResult:
     """Implement ``hypothesis_text`` as a real, validated, committed source edit.
 
     ``config`` is the per-experiment config object (WRAF's ``Hypothesis``); it is
-    summarized for the prompt but never mutated. The coding agent commits on the
-    branch that is *already checked out* by the branch-creation step — it never
-    pushes, merges, or touches ``master``.
+    summarized for the prompt but never mutated. ``new_flag`` is the CLI flag the
+    change must introduce (derived by the caller from the hypothesis's
+    hyperparameters); ``None`` means a pure edit with no new CLI surface. The
+    coding agent commits on the branch that is *already checked out* by the
+    branch-creation step — it never pushes, merges, or touches ``master``.
     """
     repo = Path(repo_path).resolve()
-    backend = llm or build_backend(env_str("WRAF_CODE_MODEL", "minimax-m3"))
+    backend = llm or build_backend(env_optional("WRAF_CODE_MODEL"))
 
     # 1. Locate the target code before editing anything (verify it exists).
+    loss_hints = task_spec.model.loss_site_hints if task_spec is not None else None
     try:
-        targets = _locate_targets(repo)
+        targets = _locate_targets(repo, loss_hints=loss_hints)
     except _AgentError as exc:
         return CodingResult(success=False, error=str(exc))
     print(f"[code] target files: {', '.join(t.rel for t in targets)}")
 
     # Idempotency / static pre-check: if the flag already exists, do not call the
     # LLM (Part B4 — never spend a token on what a regex can answer).
-    if _flag_already_present(targets):
-        print(f"[code] {_NEW_FLAG} already present; nothing to do")
-        return CodingResult(success=False, error=f"{_NEW_FLAG} already implemented")
+    if _flag_already_present(targets, new_flag):
+        print(f"[code] {new_flag} already present; nothing to do")
+        return CodingResult(success=False, error=f"{new_flag} already implemented")
 
     config_summary = _summarize_config(config)
 
     # 2. Generate a minimal unified diff (caveman prompt, single batched call).
-    diff_text = _generate_diff(backend, hypothesis_text, targets, config_summary, task_spec)
+    diff_text = _generate_diff(
+        backend, hypothesis_text, targets, config_summary, task_spec, new_flag
+    )
     rejected = _rejection_reason(diff_text)
     if rejected is not None:
         print(f"[code] LLM rejected the task: {rejected}")
@@ -108,17 +108,8 @@ def apply_hypothesis(
             last_error = applied.error
             print(f"[code] could not apply diff: {applied.error}")
         else:
-            # 5. Schema isolation — reject if the change reached the contract.
-            schema_hit = _schema_violation(applied.changed)
-            if schema_hit is not None:
-                _restore(repo, applied.changed)
-                return CodingResult(
-                    success=False,
-                    error=f"Refusing change: touches schema ({schema_hit}).",
-                )
-
-            # 7. Validation gate BEFORE commit: syntax + 1-batch dry-run.
-            ok, val_error = _validate(repo, applied.changed, task_spec)
+            # Validation gate BEFORE commit: syntax + 1-batch dry-run.
+            ok, val_error = _validate(repo, applied.changed, task_spec, new_flag)
             if ok:
                 files = sorted(applied.changed)
                 commit_hash, commit_err = _commit(repo, files, hypothesis_text)
@@ -165,7 +156,8 @@ class _Target:
     role: str  # "loss" | "argparse"
 
 
-# Patterns that mark where a reconstruction / training loss is computed.
+# Default patterns marking where a reconstruction / training loss is computed.
+# A task YAML may override the loss-site patterns via model.loss_site_hints.
 _LOSS_PATTERNS = (
     re.compile(r"reconstruction|recon_loss|mae_loss|forward_loss", re.IGNORECASE),
     re.compile(r"\bloss\s*=\s*criterion\s*\("),
@@ -175,15 +167,31 @@ _ARGPARSE_PATTERN = re.compile(r"add_argument\(|argparse\.ArgumentParser")
 _SKIP_DIRS = {"preprocessing", "dataset_classes", ".git", "__pycache__"}
 
 
-def _locate_targets(repo: Path) -> list[_Target]:
+def _compile_loss_hints(loss_hints: list[str] | None) -> tuple[re.Pattern, ...] | None:
+    """Compile task-provided loss-site regexes; None falls back to defaults."""
+    if not loss_hints:
+        return None
+    compiled: list[re.Pattern] = []
+    for hint in loss_hints:
+        try:
+            compiled.append(re.compile(str(hint), re.IGNORECASE))
+        except re.error as exc:
+            print(f"[code] ignoring invalid loss_site_hint {hint!r}: {exc}")
+    return tuple(compiled) or None
+
+
+def _locate_targets(repo: Path, loss_hints: list[str] | None = None) -> list[_Target]:
     """Find the loss-computation file and the argparse entrypoint by inspection.
 
     Never assumes a path: the repo is grepped and candidate files are verified to
     exist before they are returned. Raises if the loss site cannot be found.
+    ``loss_hints`` (task YAML ``model.loss_site_hints``) override the default
+    loss-site patterns when provided.
     """
     if not repo.exists():
         raise _AgentError(f"repo_path does not exist: {repo}")
 
+    hint_patterns = _compile_loss_hints(loss_hints)
     loss_file: _Target | None = None
     loss_rank = -1
     argparse_file: _Target | None = None
@@ -198,7 +206,7 @@ def _locate_targets(repo: Path) -> list[_Target]:
             continue
         rel = path.relative_to(repo).as_posix()
 
-        rank = _loss_rank(text)
+        rank = _loss_rank(text, hint_patterns)
         if rank > loss_rank:
             loss_rank = rank
             loss_file = _Target(path, rel, text, "loss")
@@ -226,23 +234,29 @@ def _locate_targets(repo: Path) -> list[_Target]:
     return targets
 
 
-def _loss_rank(text: str) -> int:
+def _loss_rank(text: str, hint_patterns: tuple[re.Pattern, ...] | None = None) -> int:
     """Higher = more likely the real loss-computation site."""
     rank = 0
-    if _LOSS_PATTERNS[0].search(text):
-        rank += 3  # explicit reconstruction / mae loss naming
-    if _LOSS_PATTERNS[1].search(text):
-        rank += 2  # loss = criterion(...)
-    elif _LOSS_PATTERNS[2].search(text):
-        rank += 1
+    if hint_patterns is not None:
+        if any(p.search(text) for p in hint_patterns):
+            rank += 3  # task-declared loss-site hint matched
+    else:
+        if _LOSS_PATTERNS[0].search(text):
+            rank += 3  # explicit reconstruction / mae loss naming
+        if _LOSS_PATTERNS[1].search(text):
+            rank += 2  # loss = criterion(...)
+        elif _LOSS_PATTERNS[2].search(text):
+            rank += 1
     if "scaler.scale(loss).backward()" in text or "loss.backward()" in text:
         rank += 1
     return rank
 
 
-def _flag_already_present(targets: list[_Target]) -> bool:
-    needle = _NEW_FLAG
-    alt = _NEW_FLAG.lstrip("-").replace("-", "_")
+def _flag_already_present(targets: list[_Target], new_flag: str | None) -> bool:
+    if not new_flag:
+        return False
+    needle = new_flag
+    alt = new_flag.lstrip("-").replace("-", "_")
     return any(needle in t.content or alt in t.content for t in targets)
 
 
@@ -252,18 +266,19 @@ def _flag_already_present(targets: list[_Target]) -> bool:
 # B2 — diff generation.
 _SYS_DIFF = (
     "You. Code agent. Task: edit one repo to implement a hypothesis.\n"
-    "Input: hypothesis text, target file path, target file content, ExperimentConfig.\n"
+    "Input: hypothesis text, target file path, target file content, experiment config.\n"
     "Output: unified diff only. No explanation. No markdown fence labels beyond ```diff.\n"
     "Rules:\n"
     "- Minimal edit. Touch fewest lines possible.\n"
-    "- New behavior gated behind new CLI flag, default off / no-op.\n"
-    "- Never edit ExperimentConfig.\n"
+    "- Only edit the provided target files.\n"
     "- If change unsafe or unclear, output exactly: REJECT: <reason>"
 )
 
-def _sys_diff_for(task_spec: TaskSpec | None) -> str:
+def _sys_diff_for(task_spec: TaskSpec | None, new_flag: str | None = None) -> str:
     """System prompt for diff generation, with task context injected when known."""
     system = _SYS_DIFF
+    if new_flag:
+        system += "\n- New behavior gated behind new CLI flag, default off / no-op."
     if task_spec is None:
         return system
     if task_spec.coding_context.strip():
@@ -291,18 +306,30 @@ def _generate_diff(
     targets: list[_Target],
     config_summary: str,
     task_spec: TaskSpec | None = None,
+    new_flag: str | None = None,
 ) -> str:
+    flag_block = (
+        f"NEW FLAG (must add to argparse, default = off / no-op): {new_flag}\n"
+        if new_flag
+        else ""
+    )
+    closing = (
+        "\nProduce one unified diff (git format, ---/+++ a/ b/ headers, @@ hunks) "
+        "covering every file you change."
+    )
+    if new_flag:
+        closing += (
+            f" Add {new_flag} to argparse and gate the new behavior behind it with a "
+            "no-op default so existing runs are unchanged."
+        )
     user = (
         f"HYPOTHESIS:\n{hypothesis_text.strip()}\n\n"
-        f"NEW FLAG (must add, default 0.0 = off): {_NEW_FLAG} (float)\n"
-        f"ExperimentConfig (read-only, never edit): {config_summary}\n\n"
+        + flag_block
+        + f"EXPERIMENT CONFIG (read-only, never edit): {config_summary}\n\n"
         + _files_block(targets)
-        + "\nProduce one unified diff (git format, ---/+++ a/ b/ headers, @@ hunks) "
-        "covering every file you change. Add the flag to argparse, thread it into the "
-        "loss computation as an additive regularizer on the embedding/feature matrix, "
-        "default 0.0 so existing runs are unchanged."
+        + closing
     )
-    return _ask(backend, _sys_diff_for(task_spec), user)
+    return _ask(backend, _sys_diff_for(task_spec, new_flag), user)
 
 
 def _refine_diff(
@@ -376,6 +403,8 @@ _FILE_FENCE_RE = re.compile(r"^```")
 def _apply_diff(repo: Path, targets: list[_Target], diff_text: str) -> _Applied:
     """Parse a (possibly multi-file) unified diff and write results atomically.
 
+    A diff may only touch the files that were passed in ``targets`` — any hunk
+    whose ``+++`` path falls outside that allowlist rejects the whole diff.
     Each changed file is written via a temp sibling + ``os.replace`` (never an
     in-place truncating write). Returns the originals so a failed validation can
     restore the tree exactly.
@@ -388,9 +417,12 @@ def _apply_diff(repo: Path, targets: list[_Target], diff_text: str) -> _Applied:
     if not per_file:
         return _Applied(False, {}, "no file hunks parsed from diff")
 
+    allowed = {t.rel for t in targets}
     changed: dict[str, str] = {}
     new_contents: dict[Path, str] = {}
     for rel, hunks in per_file.items():
+        if rel not in allowed:
+            return _Applied(False, {}, f"diff touches file outside declared targets: {rel}")
         target = _safe_target(repo, rel)
         if target is None:
             return _Applied(False, {}, f"path traversal / outside repo: {rel}")
@@ -522,30 +554,13 @@ def _restore(repo: Path, changed: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# schema isolation
-# ---------------------------------------------------------------------------
-def _schema_violation(changed: dict[str, str]) -> str | None:
-    """Return a sentinel if any edited file is (or defines) the config schema.
-
-    ``changed`` maps ``rel -> original content``; a file that already defines an
-    ``ExperimentConfig``/``Hypothesis`` schema IS the contract, so editing it is
-    forbidden regardless of what the diff did.
-    """
-    for rel, original in changed.items():
-        low = rel.lower()
-        if "experimentconfig" in low.replace("_", "") or low.endswith("schema.py"):
-            return rel
-        for sentinel in _SCHEMA_SENTINELS:
-            if sentinel in original:
-                return f"{rel}:{sentinel}"
-    return None
-
-
-# ---------------------------------------------------------------------------
 # validation gate (syntax + 1-batch dry-run)
 # ---------------------------------------------------------------------------
 def _validate(
-    repo: Path, changed: dict[str, str], task_spec: TaskSpec | None = None
+    repo: Path,
+    changed: dict[str, str],
+    task_spec: TaskSpec | None = None,
+    new_flag: str | None = None,
 ) -> tuple[bool, str | None]:
     # (a) syntax check on every changed python file.
     py_files = [r for r in changed if r.endswith(".py")]
@@ -554,11 +569,11 @@ def _validate(
         return False, f"py_compile failed:\n{err}"
 
     # (b) argparse + import smoke: the entrypoint must still --help cleanly and
-    #     expose the new flag. Catches import errors and broken argparse without
-    #     needing data, weights, or a GPU.
+    #     expose the new flag (when one was required). Catches import errors and
+    #     broken argparse without needing data, weights, or a GPU.
     entry = _find_entrypoint(repo, changed)
     if entry is not None:
-        ok, err = _help_smoke(repo, entry)
+        ok, err = _help_smoke(repo, entry, new_flag)
         if not ok:
             return False, f"--help smoke failed:\n{err}"
 
@@ -566,7 +581,7 @@ def _validate(
     #     fault blocks the commit; a pure environment precondition (missing data/
     #     weights/torch/CUDA) is downgraded to a warning since (a)+(b) already
     #     proved the edit is sound.
-    ok, err, skipped = _dry_run(repo, entry, changed, task_spec)
+    ok, err, skipped = _dry_run(repo, entry, changed, task_spec, new_flag)
     if skipped:
         print(f"[code] dry-run skipped (env precondition): {err}")
         return True, None
@@ -602,24 +617,29 @@ def _find_entrypoint(repo: Path, changed: dict[str, str]) -> str | None:
     return None
 
 
-def _help_smoke(repo: Path, entry: str) -> tuple[bool, str]:
+def _help_smoke(repo: Path, entry: str, new_flag: str | None = None) -> tuple[bool, str]:
     proc = _run([sys.executable, entry, "--help"], repo, timeout=180)
     if proc is None:
         return False, "could not launch entrypoint"
     out = f"{proc.stdout}\n{proc.stderr}"
     if _looks_like_code_fault(out) and proc.returncode != 0:
         return False, out.strip()[-1500:]
-    # argparse prints help then exits 0; the new flag must be advertised.
-    flag_name = _NEW_FLAG.lstrip("-")
-    if proc.returncode == 0 and flag_name not in out:
-        return False, f"new flag {_NEW_FLAG} not present in --help output"
+    # argparse prints help then exits 0; a required new flag must be advertised.
+    if new_flag:
+        flag_name = new_flag.lstrip("-")
+        if proc.returncode == 0 and flag_name not in out:
+            return False, f"new flag {new_flag} not present in --help output"
     if proc.returncode not in (0,) and _looks_like_code_fault(out):
         return False, out.strip()[-1500:]
     return True, ""
 
 
 def _dry_run(
-    repo: Path, entry: str | None, changed: dict[str, str], task_spec: TaskSpec | None = None
+    repo: Path,
+    entry: str | None,
+    changed: dict[str, str],
+    task_spec: TaskSpec | None = None,
+    new_flag: str | None = None,
 ) -> tuple[bool, str, bool]:
     """Run a tiny 1-epoch/1-batch training pass with the new flag enabled.
 
@@ -660,8 +680,9 @@ def _dry_run(
             "--epochs", "1",
             "--batch-size", env_str("WRAF_DRYRUN_BATCH_SIZE", "8"),
             "--seed", env_str("WRAF_SEED", "42"),
-            _NEW_FLAG, env_str("WRAF_DRYRUN_FLAG_VALUE", "0.01"),
         ]
+        if new_flag:
+            cmd += [new_flag, env_str("WRAF_DRYRUN_FLAG_VALUE", "0.01")]
         device = env_optional("WRAF_DEVICE")
         if device:
             cmd += ["--device", device]
@@ -681,7 +702,7 @@ def _dry_run(
 
 _CODE_FAULT_RE = re.compile(
     r"SyntaxError|IndentationError|NameError|TypeError|AttributeError|"
-    r"ImportError|ValueError: .*rank.reg|unrecognized arguments|"
+    r"ImportError|unrecognized arguments|"
     r"the following arguments|TabError|UnboundLocalError",
     re.IGNORECASE,
 )
@@ -760,7 +781,7 @@ def _show_commit_diff(repo: Path, commit_hash: str) -> str:
 # ---------------------------------------------------------------------------
 # chat-orchestrator tool wrapper (generic change_spec; fast path, no approval)
 # ---------------------------------------------------------------------------
-# Caveman prompts for the generic (non rank-reg) change path. Do not lengthen.
+# Caveman prompt for the generic chat-fast-path change. Do not lengthen.
 _SYS_CHANGE_DIFF = (
     "You. Code agent. Task: implement a change request in one repo.\n"
     "Input: change request, target file path(s), target file content.\n"
@@ -768,8 +789,8 @@ _SYS_CHANGE_DIFF = (
     "No prose. A ```diff fence is allowed.\n"
     "Rules:\n"
     "- Minimal edit. Touch fewest lines possible.\n"
+    "- Only edit the provided target files.\n"
     "- Keep existing behavior working; never break imports or argparse.\n"
-    "- Never edit a config/schema class (ExperimentConfig, Hypothesis).\n"
     "- If unsafe or impossible, output exactly: REJECT: <reason>"
 )
 
@@ -803,7 +824,8 @@ def call_coding_agent(
         return {"status": "failed", "branch": "", "diff_summary": f"repo not found: {repo}"}
 
     started = time.time()
-    backend = build_backend(env_str("WRAF_CODE_MODEL", "minimax-m3"))
+    # None falls through to llm_backend's single default (WRAF_OLLAMA_MODEL).
+    backend = build_backend(env_optional("WRAF_CODE_MODEL"))
 
     # 1. Isolated branch via the existing branch-creation logic.
     hyp = Hypothesis(
@@ -904,10 +926,6 @@ def _run_change(
         if not applied.ok:
             last_error = applied.error
         else:
-            schema_hit = _schema_violation(applied.changed)
-            if schema_hit is not None:
-                _restore(repo, applied.changed)
-                return {"status": "failed", "branch": branch, "diff_summary": f"touches schema ({schema_hit})"}
             ok, val_error = _validate_change(repo, applied.changed)
             if ok:
                 files = sorted(applied.changed)

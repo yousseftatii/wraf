@@ -26,18 +26,20 @@ _FIXED_FLAGS = frozenset(
         "seed", "device",
     }
 )
-# main_finetune.py flags the hypothesis engine may tune (LoRA fine-tuning regime).
-# ``rank-reg-weight`` is a code-introduced flag: it does not exist on the
-# unmodified repo, but once the coding agent commits it on a hypothesis branch
-# the runner must pass it through so the code change is actually exercised.
+# Base set of trainer flags the hypothesis engine may tune. At command-build
+# time this is unioned with the task's search_space and tunable_defaults keys,
+# so a task YAML can introduce a new tunable flag with no code edit.
 _TUNABLE_FLAGS = frozenset(
     {
         "lora-rank", "lora-alpha", "lr", "blr", "epochs", "batch-size",
         "accum-steps", "weight-decay", "layer-decay", "min-lr", "warmup-epochs",
         "smoothing", "max-grad-norm", "class-weights", "frozen-blocks",
-        "rank-reg-weight",
     }
 )
+
+
+def _norm_flag(flag: object) -> str:
+    return str(flag).strip().lstrip("-").replace("_", "-")
 
 
 @dataclass
@@ -243,25 +245,40 @@ class ExperimentRunner:
 
         # The static allowlist is a safety gate, not a source of values; the
         # task's fixed CLI keys are merged in so it stays accurate per task.
-        fixed_flags = _FIXED_FLAGS | {
-            str(k).strip().lstrip("-").replace("_", "-") for k in spec.model.fixed_cli
-        }
+        fixed_flags = _FIXED_FLAGS | {_norm_flag(k) for k in spec.model.fixed_cli}
+        # Tunables: static base ∪ the task's own search space / defaults, so a
+        # task YAML can introduce a new tunable flag with no code edit.
+        tunable_flags = (
+            _TUNABLE_FLAGS
+            | {_norm_flag(k) for k in spec.search_space}
+            | {_norm_flag(k) for k in spec.model.tunable_defaults}
+        )
+        # The blacklist is enforced in code, not just prompted.
+        blacklisted = {_norm_flag(k) for k in spec.blacklisted_flags}
 
         # Task-defined tunable defaults; hypothesis hyperparameters overlay these.
-        tunables: dict[str, object] = dict(spec.model.tunable_defaults)
+        tunables: dict[str, object] = {
+            _norm_flag(k): v for k, v in spec.model.tunable_defaults.items()
+        }
         proposed = dict(getattr(hypothesis, "hyperparameters", None) or {})
         for raw_key, value in proposed.items():
-            key = str(raw_key).strip().lstrip("-").replace("_", "-")
+            key = _norm_flag(raw_key)
+            if key in blacklisted:
+                print(f"[run] WARNING: rejecting blacklisted flag proposed as hyperparameter: --{key}")
+                continue
             if key in fixed_flags:
                 print(f"[run] ignoring fixed flag proposed as hyperparameter: --{key}")
                 continue
-            if key not in _TUNABLE_FLAGS:
+            if key not in tunable_flags:
                 print(f"[run] ignoring unknown hyperparameter: --{key}")
                 continue
             tunables[key] = value
 
         flags: list[str] = list(fixed)
         for key, value in tunables.items():
+            if key in blacklisted:
+                print(f"[run] WARNING: dropping blacklisted flag from tunables: --{key}")
+                continue
             flags += self._render_flag(key, value)
 
         extra = shlex.split(env_optional("WRAF_EXTRA_TRAIN_ARGS") or "")

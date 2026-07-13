@@ -21,7 +21,7 @@ from .repo_indexer import (
     query_collection,
     query_repo_code,
 )
-from .utils import env_str
+from .utils import env_optional
 from .web_search import call_researcher
 
 # ── Tool schemas — defined once, shared by both entry functions ──────────────
@@ -169,7 +169,8 @@ def orchestrate_chat(message: str, history: list[dict] | None = None, task_spec=
         )
 
     try:
-        backend = build_backend(env_str("WRAF_CHAT_MODEL", "glm-5.1"))
+        # None falls through to llm_backend's single default (WRAF_OLLAMA_MODEL).
+        backend = build_backend(env_optional("WRAF_CHAT_MODEL"))
     except LLMBackendError as exc:
         return {"response": f"Reasoning backend unavailable: {exc}", "tool_used": None, "tool_result": None}
 
@@ -212,7 +213,11 @@ def orchestrate_chat(message: str, history: list[dict] | None = None, task_spec=
 
         # Dispatch tool and inject result into accumulated context for next turn.
         if tool == "research":
-            findings = call_researcher(args, repo_context=_repo_context_hint(repo_hits))
+            findings = call_researcher(
+                args,
+                repo_context=_repo_context_hint(repo_hits),
+                domain_hint=task_spec.domain_hint() if task_spec is not None else "",
+            )
             snippet = findings[:600]
             tool_log.append({"tool": "research", "args": args, "result": snippet})
             accumulated_context += f"\n\nRESEARCH RESULT ({args[:80]}):\n{findings[:2000]}"
@@ -258,8 +263,14 @@ def orchestrate_autopilot_step(
     from .hypothesis_engine import HypothesisEngine
     from .web_search import build_search_tool
 
-    llm = build_backend(env_str("WRAF_CHAT_MODEL", "glm-5.1"))
-    engine = HypothesisEngine(llm=llm, search=build_search_tool(), task_spec=task_spec)
+    llm = build_backend(env_optional("WRAF_CHAT_MODEL"))
+    engine = HypothesisEngine(
+        llm=llm,
+        search=build_search_tool(
+            domain_hint=task_spec.domain_hint() if task_spec is not None else ""
+        ),
+        task_spec=task_spec,
+    )
 
     combined_meta = "\n".join(filter(None, [literature, meta_summary]))
 
