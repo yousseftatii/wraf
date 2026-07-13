@@ -50,6 +50,8 @@ class ModelSpec:
     # Optional regexes marking where the training loss is computed; empty means
     # the coding agent falls back to its built-in heuristics.
     loss_site_hints: list[str] = field(default_factory=list)
+    # Output classes for classification tasks (standalone experiments need it).
+    num_classes: int = 0
 
 
 @dataclass
@@ -59,6 +61,9 @@ class DataSpec:
     preprocess_args: dict
     preprocess_check: str
     raw_path: str = ""
+    # Dataset keys inside the preprocessed h5 (e.g. sample/label, image/label).
+    sample_key: str = ""
+    label_key: str = ""
 
     def h5_abs(self) -> Path:
         """Absolute path of the preprocessed dataset, anchored at the project root."""
@@ -148,6 +153,8 @@ def _build_spec(payload: dict) -> TaskSpec:
             preprocess_args=dict(data.get("preprocess_args") or {}),
             preprocess_check=str(data.get("preprocess_check", "")),
             raw_path=str(data.get("raw_path", "")),
+            sample_key=str(data.get("sample_key", "")),
+            label_key=str(data.get("label_key", "")),
         ),
         model=ModelSpec(
             architecture=str(model.get("architecture", "")),
@@ -156,6 +163,7 @@ def _build_spec(payload: dict) -> TaskSpec:
             safe_to_modify=[str(x) for x in (model.get("safe_to_modify") or [])],
             do_not_touch=[str(x) for x in (model.get("do_not_touch") or [])],
             loss_site_hints=[str(x) for x in (model.get("loss_site_hints") or [])],
+            num_classes=int(model.get("num_classes", 0) or 0),
         ),
         metric=MetricSpec(
             name=str(metric.get("name", "")),

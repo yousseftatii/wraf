@@ -5,12 +5,15 @@ modality: vision
 data:
   h5_path: _external/datasets/rfs.h5
   raw_path: _external/datasets/rfs
+  sample_key: image
+  label_key: label
   preprocess_script: preprocessing/preprocess_rfs.py
   preprocess_args: {}
   preprocess_check: _external/datasets/rfs.h5
 
 model:
   architecture: vit_multi_base
+  num_classes: 20
   fixed_cli: {model: vit_multi_base, use-conditional-ln: true, lora: true}
   tunable_defaults: {lora-rank: 32, lora-alpha: 32, epochs: 20,
                      batch-size: 64}

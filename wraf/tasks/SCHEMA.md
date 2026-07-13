@@ -30,6 +30,8 @@ Relative paths resolve against the WRAF project root (the parent of the
 |---|---|---|
 | `h5_path` | str | Path of the preprocessed dataset the trainer consumes. |
 | `raw_path` | str | Directory of the raw dataset the preprocessing script reads. `WRAF_RAW_DATA_PATH` (if set) overrides it. |
+| `sample_key` | str | h5 dataset key holding the samples (e.g. `sample`, `image`). Used by standalone experiments that read the h5 directly. |
+| `label_key` | str | h5 dataset key holding the integer class labels (e.g. `label`). |
 | `preprocess_script` | str | Path (relative to the target repo) of the preprocessing script to shell out to. |
 | `preprocess_args` | mapping | Extra `--key value` args passed to the preprocessing script (e.g. `{version: "2022"}`). May be empty. |
 | `preprocess_check` | str | File whose existence (non-empty) means preprocessing has already run. |

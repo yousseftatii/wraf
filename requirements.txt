@@ -12,3 +12,5 @@ requests>=2.31.0
 # Persistent on-disk ChromaDB (no server, no API key) + MiniLM sentence embeddings.
 chromadb>=0.5.0
 sentence-transformers>=2.2.0
+# Block-probe experiment report (wraf/experiments/block_probe_report.py).
+matplotlib>=3.8

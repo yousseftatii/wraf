@@ -5,12 +5,15 @@ modality: iq
 data:
   h5_path: data/rml2022.h5
   raw_path: _external/datasets/rml22
+  sample_key: sample
+  label_key: label
   preprocess_script: preprocessing/preprocess_rml.py
   preprocess_args: {version: "2022"}
   preprocess_check: data/rml2022.h5
 
 model:
   architecture: vit_multi_small
+  num_classes: 11
   fixed_cli: {model: vit_multi_small, use-conditional-ln: true, lora: true}
   tunable_defaults: {lora-rank: 32, lora-alpha: 32, smoothing: 0.1,
                      epochs: 20, batch-size: 128}
