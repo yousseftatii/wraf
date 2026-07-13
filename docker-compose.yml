@@ -1,0 +1,96 @@
+# WRAF — run the agent in a container, wired end-to-end.
+# Task is selected via --task CLI arg (rml | rfs), not an env var.
+# Task config (metric, baseline, model flags) lives in wraf/tasks/<task>.yaml.
+#
+#   start:  docker compose up -d --build      (or: .\wraf.ps1 start)
+#   stop:   docker compose down               (or: .\wraf.ps1 stop)
+#   logs:   docker compose logs -f            (or: .\wraf.ps1 logs)
+#
+# To switch tasks, set WRAF_TASK_ARG before starting:
+#   $env:WRAF_TASK_ARG="rfs"; docker compose up -d --build
+#
+# GPU (optional): install NVIDIA Container Toolkit, set
+#   $env:WRAF_DEVICE="cuda" before `up`, and uncomment the deploy block below.
+
+services:
+  wraf:
+    build: .
+    image: wraf:latest
+    container_name: wraf
+    ports:
+      - "7860:7860"
+    env_file: .env
+    environment:
+      # --- paths inside the container (match volume mounts below) ------------
+      WRAF_REPO_PATH: /repo
+      WRAF_RAW_DATA_PATH: /raw_data/rml22
+      WRAF_DATA_PATH: /data/rml2022.h5
+      WRAF_WEIGHTS_PATH: /weights/wavesfm-v1p0.pth
+      WRAF_WORKSPACE: /wraf_workspace
+      # --- LLM ---------------------------------------------------------------
+      WRAF_OLLAMA_MODEL: ${WRAF_OLLAMA_MODEL:-minimax-m3}
+      WRAF_OLLAMA_HOST: ${WRAF_OLLAMA_HOST:-https://ollama.com}
+      WRAF_OLLAMA_API_KEY: ${WRAF_OLLAMA_API_KEY:-}
+      WRAF_CHAT_MODEL: ${WRAF_CHAT_MODEL:-gpt-oss-120b-cloud}
+      WRAF_CODE_MODEL: ${WRAF_CODE_MODEL:-minimax-m3}
+      # --- infrastructure ----------------------------------------------------
+      WRAF_TRAIN_CMD: python main_finetune.py
+      WRAF_DEVICE: ${WRAF_DEVICE:-cpu}
+      WRAF_UI_HOST: 0.0.0.0
+      WRAF_UI_PORT: "7860"
+      WRAF_OPEN_BROWSER: "false"
+      WRAF_MAX_CYCLES: ${WRAF_MAX_CYCLES:-5}
+      WRAF_TRAIN_TIMEOUT: ${WRAF_TRAIN_TIMEOUT:-14400}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ./_external/wavesfm/wavesfm-main:/repo
+      - ./_external/datasets/rml22:/raw_data/rml22:ro
+      - ./_external/weights:/weights:ro
+      - ./data:/data
+      - ./wraf_workspace:/wraf_workspace
+      # --- RFS dataset (uncomment when running --task rfs) -------------------
+      # - ./_external/datasets/rfs:/raw_data/rfs:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: [
+      "--repo-path", "/repo",
+      "--task",      "${WRAF_TASK_ARG:-rml}",
+      "--mode",      "${WRAF_MODE:-autopilot}"
+    ]
+    stdin_open: true
+    tty: true
+    network_mode: bridge
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # --- Optional local Ollama sidecar -----------------------------------------
+  # Uncomment to run Ollama inside compose instead of talking to Ollama Cloud.
+  # Then set in your .env:
+  #   WRAF_OLLAMA_HOST=http://ollama:11434
+  #   WRAF_OLLAMA_MODEL=llama3.1
+  #   WRAF_OLLAMA_API_KEY=         (leave blank for local server)
+  # Pull the model after first start:
+  #   docker compose exec ollama ollama pull llama3.1
+  #
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: wraf-ollama
+  #   ports:
+  #     - "11434:11434"
+  #   volumes:
+  #     - ./ollama:/root/.ollama
+  #   network_mode: bridge
+  #   restart: unless-stopped
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: all
+  #             capabilities: [gpu]

@@ -1,0 +1,54 @@
+# WRAF — Singularity / Apptainer definition for UCalgary ARC (and any HPC).
+#
+# Built FROM the exact same Docker image used locally and on the lab GPU node, so
+# the code that runs on ARC is byte-for-byte identical — zero code changes across
+# environments. Everything is configured through WRAF_* environment variables.
+#
+# Build (on a machine that can reach the image):
+#   # from a registry:
+#   singularity build wraf.sif singularity.def
+#   # or from a locally-built docker image (change the header to docker-daemon):
+#   #   Bootstrap: docker-daemon
+#   #   From: wraf:latest
+#
+# Run on ARC with GPU + your data bound in (override any WRAF_* as needed):
+#   singularity run --nv \
+#     --bind /path/to/wavesfm:/repo \
+#     --bind /path/to/raw_rml22:/raw_data/rml22 \
+#     --bind /path/to/weights:/weights \
+#     --bind $SLURM_TMPDIR/data:/data \
+#     --bind $SLURM_TMPDIR/wraf_workspace:/wraf_workspace \
+#     --env WRAF_OLLAMA_API_KEY=$WRAF_OLLAMA_API_KEY \
+#     wraf.sif --repo-path /repo
+
+Bootstrap: docker
+From: wraf:latest
+
+%environment
+    # Container-internal defaults — bind your real paths over these at run time.
+    export WRAF_REPO_PATH=/repo
+    export WRAF_WORKSPACE=/wraf_workspace
+    export WRAF_RAW_DATA_PATH=/raw_data/rml22
+    export WRAF_DATA_PATH=/data/rml2022.h5
+    export WRAF_WEIGHTS_PATH=/weights/wavesfm-v1p0.pth
+    export WRAF_TASK=rml
+    export WRAF_PRIMARY_METRIC=accuracy
+    export WRAF_HIGHER_IS_BETTER=true
+    export WRAF_BASELINE_METRIC=56.5
+    export WRAF_TRAIN_CMD="python main_finetune.py"
+    export WRAF_DEVICE=cuda
+    export WRAF_OLLAMA_MODEL=gpt-oss:120b
+    export WRAF_OLLAMA_HOST=https://ollama.com
+    # WRAF_OLLAMA_API_KEY is intentionally NOT baked in — pass it at run time.
+    export WRAF_UI_HOST=0.0.0.0
+    export WRAF_UI_PORT=7860
+    export WRAF_OPEN_BROWSER=false
+    export WRAF_MAX_CYCLES=5
+    export WRAF_TRAIN_TIMEOUT=14400
+
+%runscript
+    exec python /app/wraf_run.py "$@"
+
+%post
+    # Nothing — every dependency is already baked into the Docker image.
+    true

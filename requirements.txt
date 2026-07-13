@@ -1,0 +1,14 @@
+# WRAF runtime dependencies (Python 3.10+ to match the foundation model repo).
+# Everything else WRAF needs is in the Python standard library (urllib, subprocess,
+# difflib, html.parser, threading, json, uuid). The model repo's own training
+# dependencies (torch, timm, ...) live in requirements of the mounted repo.
+fastapi==0.115.6
+uvicorn==0.34.0
+python-multipart==0.0.20
+ollama>=0.4.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+# Local RAG stack for chat-orchestrator mode (repo_code + literature retrieval).
+# Persistent on-disk ChromaDB (no server, no API key) + MiniLM sentence embeddings.
+chromadb>=0.5.0
+sentence-transformers>=2.2.0

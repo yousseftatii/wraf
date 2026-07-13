@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+wraf_workspace/
+data/*.h5
+_external/

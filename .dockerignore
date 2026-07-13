@@ -1,0 +1,15 @@
+# Build context excludes — keeps the image build fast and free of host-only data.
+.venv/
+wraf_workspace/
+_external/
+.git/
+**/__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+!.env.example
+*.md
+Dockerfile
+docker-compose.yml
+wraf.ps1
