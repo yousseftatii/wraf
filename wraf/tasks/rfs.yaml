@@ -3,10 +3,11 @@ display_name: "CommRad RF Signal Classification"
 modality: vision
 
 data:
-  h5_path: wraf_external/datasets/rfs.h5
+  h5_path: _external/datasets/rfs.h5
+  raw_path: _external/datasets/rfs
   preprocess_script: preprocessing/preprocess_rfs.py
   preprocess_args: {}
-  preprocess_check: wraf_external/datasets/rfs.h5
+  preprocess_check: _external/datasets/rfs.h5
 
 model:
   architecture: vit_multi_base

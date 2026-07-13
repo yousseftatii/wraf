@@ -7,8 +7,6 @@ from pathlib import Path
 from .llm_backend import LLMBackend, LLMBackendError
 from .utils import (
     atomic_write_json,
-    env_bool,
-    env_optional,
     estimate_tokens,
     extract_json_block,
 )
@@ -85,11 +83,21 @@ class RepoProfile:
 class RepoAnalyst:
     """Deep static analysis of the foundation model repo -> RepoProfile."""
 
-    def __init__(self, repo_path: str | Path, workspace: str | Path, llm: LLMBackend) -> None:
+    def __init__(
+        self,
+        repo_path: str | Path,
+        workspace: str | Path,
+        llm: LLMBackend,
+        task_id: str | None = None,
+    ) -> None:
         self.repo_path = Path(repo_path).resolve()
         self.workspace = Path(workspace)
         self.llm = llm
-        self.cache_path = self.workspace / "repo_profile.json"
+        # Per-task cache: two tasks on the same repo must never share a profile
+        # (the metric/baseline they carry differ).
+        self.cache_path = self.workspace / (
+            f"repo_profile_{task_id}.json" if task_id else "repo_profile.json"
+        )
 
     def analyze(self, re_analyze: bool = False) -> RepoProfile:
         if self.cache_path.exists() and not re_analyze:
@@ -120,7 +128,7 @@ class RepoAnalyst:
             data_pipeline_summary=data_pipeline_summary,
             primary_metric=primary_metric,
             higher_is_better=higher_is_better,
-            baseline_result=self._configured_baseline(),
+            baseline_result=None,
             conventions=conventions,
             file_tree=file_tree,
             raw_file_contents=contents,
@@ -201,9 +209,11 @@ class RepoAnalyst:
         return None
 
     def _resolve_primary_metric(self, contents: dict[str, str]) -> tuple[str, bool]:
-        metric = env_optional("WRAF_PRIMARY_METRIC")
-        if metric:
-            return metric, env_bool("WRAF_HIGHER_IS_BETTER", True)
+        """Heuristic metric guess — only meaningful for task-free (generic) runs.
+
+        When a TaskSpec is loaded, Orchestrator.setup() overwrites the profile's
+        metric contract with the task's, so this result is never user-visible.
+        """
         joined = "\n".join(contents.values())
         if 'best_key = "pca"' in joined or "pca" in joined:
             return "pca", True
@@ -213,39 +223,18 @@ class RepoAnalyst:
             return "mae", False
         return "loss", False
 
-    def _configured_baseline(self) -> float | None:
-        raw = env_optional("WRAF_BASELINE_VALUE") or env_optional("WRAF_BASELINE_METRIC")
-        if raw is None:
-            return None
-        try:
-            return float(raw)
-        except ValueError:
-            return None
-
     def _apply_runtime_overrides(self, profile: RepoProfile) -> RepoProfile:
         """Reconcile a cached profile with the current runtime environment.
 
         The cache may have been built in a different location (e.g. on the host
         before mounting the repo at /repo in a container), so the stored
-        repo_path can be wrong. Metric/baseline env vars may also have changed
-        since the cache was written. Trust the live runtime values here.
+        repo_path can be wrong. The metric/baseline contract is owned by the
+        TaskSpec (applied in Orchestrator.setup), never by env vars.
         """
         runtime_repo = str(self.repo_path)
         if profile.repo_path != runtime_repo:
             print(f"[repo] correcting cached repo_path {profile.repo_path!r} -> {runtime_repo!r}")
             profile.repo_path = runtime_repo
-
-        metric = env_optional("WRAF_PRIMARY_METRIC")
-        if metric and metric != profile.primary_metric:
-            print(f"[repo] applying WRAF_PRIMARY_METRIC: {profile.primary_metric!r} -> {metric!r}")
-            profile.primary_metric = metric
-            profile.higher_is_better = env_bool("WRAF_HIGHER_IS_BETTER", True)
-
-        baseline = self._configured_baseline()
-        if baseline is not None and baseline != profile.baseline_result:
-            print(f"[repo] applying configured baseline: {profile.baseline_result} -> {baseline}")
-            profile.baseline_result = baseline
-
         return profile
 
     # ------------------ LLM extraction ------------------

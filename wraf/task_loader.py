@@ -12,6 +12,21 @@ from pathlib import Path
 import yaml
 
 _TASKS_DIR = Path(__file__).resolve().parent / "tasks"
+# WRAF project root: the parent of the wraf/ package. All relative paths in a
+# task YAML are anchored here, never at the process CWD.
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def resolve_path(rel: str) -> Path:
+    """Resolve a task-YAML path against the WRAF project root.
+
+    Absolute inputs pass through unchanged; relative inputs are anchored at the
+    parent of the ``wraf/`` package so they are independent of the CWD.
+    """
+    path = Path(rel)
+    if path.is_absolute():
+        return path
+    return (_PROJECT_ROOT / path).resolve()
 
 
 @dataclass
@@ -40,6 +55,19 @@ class DataSpec:
     preprocess_script: str
     preprocess_args: dict
     preprocess_check: str
+    raw_path: str = ""
+
+    def h5_abs(self) -> Path:
+        """Absolute path of the preprocessed dataset, anchored at the project root."""
+        return resolve_path(self.h5_path)
+
+    def check_abs(self) -> Path:
+        """Absolute path of the preprocess-check file, anchored at the project root."""
+        return resolve_path(self.preprocess_check)
+
+    def raw_abs(self) -> Path | None:
+        """Absolute path of the raw dataset directory, or None if not declared."""
+        return resolve_path(self.raw_path) if self.raw_path else None
 
 
 @dataclass
@@ -111,6 +139,7 @@ def _build_spec(payload: dict) -> TaskSpec:
             preprocess_script=str(data.get("preprocess_script", "")),
             preprocess_args=dict(data.get("preprocess_args") or {}),
             preprocess_check=str(data.get("preprocess_check", "")),
+            raw_path=str(data.get("raw_path", "")),
         ),
         model=ModelSpec(
             architecture=str(model.get("architecture", "")),

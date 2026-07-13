@@ -22,9 +22,10 @@ services:
     env_file: .env
     environment:
       # --- paths inside the container (match volume mounts below) ------------
+      # Dataset paths, metric, and baselines come from wraf/tasks/<task>.yaml;
+      # relative YAML paths resolve against /app (the WRAF project root).
       WRAF_REPO_PATH: /repo
       WRAF_RAW_DATA_PATH: /raw_data/rml22
-      WRAF_DATA_PATH: /data/rml2022.h5
       WRAF_WEIGHTS_PATH: /weights/wavesfm-v1p0.pth
       WRAF_WORKSPACE: /wraf_workspace
       # --- LLM ---------------------------------------------------------------
@@ -46,7 +47,7 @@ services:
       - ./_external/wavesfm/wavesfm-main:/repo
       - ./_external/datasets/rml22:/raw_data/rml22:ro
       - ./_external/weights:/weights:ro
-      - ./data:/data
+      - ./data:/app/data
       - ./wraf_workspace:/wraf_workspace
       # --- RFS dataset (uncomment when running --task rfs) -------------------
       # - ./_external/datasets/rfs:/raw_data/rfs:ro

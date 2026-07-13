@@ -61,7 +61,12 @@ class Orchestrator:
         self.llm = llm or build_backend()
         self.search = search or build_search_tool()
 
-        self.analyst = RepoAnalyst(self.repo_path, self.workspace, self.llm)
+        self.analyst = RepoAnalyst(
+            self.repo_path,
+            self.workspace,
+            self.llm,
+            task_id=task_spec.task_id if task_spec is not None else None,
+        )
         self.repo_profile: RepoProfile | None = None
         self.memory: ExperimentMemory | None = None
         self.meta_memory: MetaMemory | None = None
@@ -78,6 +83,19 @@ class Orchestrator:
         self.ui.mark_stage("RepoAnalyst", "running")
         profile = self.analyst.analyze(re_analyze=self.config.re_analyze)
         self.ui.mark_stage("RepoAnalyst", "done")
+        if self.task_spec is not None:
+            # TaskSpec owns the metric contract: everything downstream (memory,
+            # report writer, UI) must see the task's metric, direction, and
+            # LoRA baseline, not whatever the repo heuristics guessed.
+            profile.primary_metric = self.task_spec.metric.stdout_key
+            profile.higher_is_better = self.task_spec.metric.higher_is_better
+            profile.baseline_result = self.task_spec.metric.baseline_lora
+            print(
+                f"[orch] task {self.task_spec.task_id} overrides profile: "
+                f"primary_metric={profile.primary_metric!r} "
+                f"higher_is_better={profile.higher_is_better} "
+                f"baseline={profile.baseline_result}"
+            )
         self.repo_profile = profile
         self.memory = ExperimentMemory(
             self.workspace, profile.primary_metric, profile.higher_is_better
@@ -417,6 +435,8 @@ class Orchestrator:
         assert self.repo_profile is not None
         if primary_value is None:
             return False
+        if self.task_spec is not None:
+            return self.task_spec.beats_baseline(primary_value)
         if self._baseline is None:
             # First measured value defines the baseline; it cannot beat itself.
             self._baseline = primary_value

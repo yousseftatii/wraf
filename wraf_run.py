@@ -63,9 +63,10 @@ def _ensure_dataset_ready(repo_path: str, spec: TaskSpec | None) -> None:
     """Preprocess the task's dataset once, if the task needs it and it's missing."""
     if spec is None or not spec.data.preprocess_script:
         return
-    check = Path(spec.data.preprocess_check)
-    output = env_str("WRAF_DATA_PATH", "") or spec.data.h5_path
-    raw = env_str("WRAF_RAW_DATA_PATH", "")
+    check = spec.data.check_abs()
+    output = spec.data.h5_abs()
+    # Raw data location: the task YAML is authoritative; the env var is an override.
+    raw = env_str("WRAF_RAW_DATA_PATH", "") or str(spec.data.raw_abs() or "")
 
     prep = DatasetPreprocessor(
         repo_path=repo_path,

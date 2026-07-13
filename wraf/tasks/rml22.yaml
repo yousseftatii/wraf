@@ -4,6 +4,7 @@ modality: iq
 
 data:
   h5_path: data/rml2022.h5
+  raw_path: _external/datasets/rml22
   preprocess_script: preprocessing/preprocess_rml.py
   preprocess_args: {version: "2022"}
   preprocess_check: data/rml2022.h5

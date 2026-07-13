@@ -61,15 +61,13 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 # ---- WRAF_* defaults (every one overridable at run time) -------------------
+# Task selection, dataset paths, metric, and baselines come from the task YAML
+# (wraf/tasks/<task>.yaml) — never from env vars. WRAF_RAW_DATA_PATH is an
+# optional override of the YAML's data.raw_path for container-internal mounts.
 ENV WRAF_REPO_PATH=/repo \
     WRAF_WORKSPACE=/wraf_workspace \
     WRAF_RAW_DATA_PATH=/raw_data/rml22 \
-    WRAF_DATA_PATH=/data/rml2022.h5 \
     WRAF_WEIGHTS_PATH=/weights/wavesfm-v1p0.pth \
-    WRAF_TASK=rml \
-    WRAF_PRIMARY_METRIC=accuracy \
-    WRAF_HIGHER_IS_BETTER=true \
-    WRAF_BASELINE_METRIC=56.5 \
     WRAF_TRAIN_CMD="python main_finetune.py" \
     WRAF_DEVICE=cuda \
     WRAF_OLLAMA_MODEL=gpt-oss:120b \

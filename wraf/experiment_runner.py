@@ -229,7 +229,7 @@ class ExperimentRunner:
 
         fixed = [
             "--task", spec.task_id,
-            "--train-data", env_str("WRAF_DATA_PATH", spec.data.h5_path),
+            "--train-data", str(spec.data.h5_abs()),
             "--val-split", env_str("WRAF_VAL_SPLIT", "0.2"),
             "--output-dir", str(run_dir),
             "--finetune", env_str("WRAF_WEIGHTS_PATH", ""),

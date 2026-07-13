@@ -629,7 +629,7 @@ def _dry_run(
     if entry is None:
         return True, "no entrypoint to dry-run", True
 
-    data = env_optional("WRAF_DATA_PATH")
+    data = str(task_spec.data.h5_abs()) if task_spec is not None else ""
     weights = env_optional("WRAF_WEIGHTS_PATH")
     if not (
         task_spec is not None
@@ -638,7 +638,7 @@ def _dry_run(
         and Path(data).exists()
         and Path(weights).exists()
     ):
-        return True, "task/DATA_PATH/WEIGHTS_PATH unset or missing", True
+        return True, "task dataset / WEIGHTS_PATH unset or missing", True
 
     with tempfile.TemporaryDirectory(prefix="wraf_dryrun_") as tmp:
         cmd = [
