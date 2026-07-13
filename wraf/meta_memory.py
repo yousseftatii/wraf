@@ -3,14 +3,10 @@ from __future__ import annotations
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
 
 from .llm_backend import LLMBackend, LLMBackendError
 from .memory import ExperimentMemory, ExperimentRecord
 from .utils import append_jsonl, extract_json_block, read_jsonl
-
-_CATEGORIES = ("lora_rank", "learning_rate", "augmentation", "loss_fn", "other")
-InsightCategory = Literal["lora_rank", "learning_rate", "augmentation", "loss_fn", "other"]
 
 
 @dataclass
@@ -18,7 +14,9 @@ class MetaInsight:
     """A reusable, evidence-backed pattern distilled from many experiments."""
 
     insight_id: str
-    category: InsightCategory
+    # Free-form axis label (e.g. "lora_rank", "learning_rate", "loss_fn");
+    # "other" when the LLM omits or blanks it.
+    category: str
     pattern: str
     confidence: float
     supporting_run_ids: list[str] = field(default_factory=list)
@@ -29,9 +27,7 @@ class MetaInsight:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "MetaInsight":
-        category = payload.get("category", "other")
-        if category not in _CATEGORIES:
-            category = "other"
+        category = str(payload.get("category") or "other").strip() or "other"
         return cls(
             insight_id=str(payload.get("insight_id") or uuid.uuid4()),
             category=category,
@@ -48,20 +44,23 @@ class MetaInsight:
 class MetaMemory:
     """Distills and stores reusable patterns across experiments (GAP 3).
 
-    Patterns live in ``meta_memory.jsonl`` (atomic append, last write per
-    ``insight_id`` wins), kept separate from the raw ``experiment_log.jsonl``.
-    Every failure mode (no records, LLM offline, malformed JSON) logs and
-    degrades gracefully so the orchestrator loop never crashes.
+    Patterns live in ``meta_memory_{task}.jsonl`` when a task is set (falling
+    back to ``meta_memory.jsonl`` for generic runs) — insights never cross
+    tasks. Appends are atomic; last write per ``insight_id`` wins. Every
+    failure mode (no records, LLM offline, malformed JSON) logs and degrades
+    gracefully so the orchestrator loop never crashes.
     """
 
     workspace: Path
     llm: LLMBackend
     memory: ExperimentMemory
+    task: str = ""
     log_name: str = "meta_memory.jsonl"
 
     @property
     def log_path(self) -> Path:
-        return Path(self.workspace) / self.log_name
+        name = f"meta_memory_{self.task}.jsonl" if self.task else self.log_name
+        return Path(self.workspace) / name
 
     def load_all_insights(self) -> list[MetaInsight]:
         by_id: dict[str, MetaInsight] = {}
@@ -87,7 +86,7 @@ class MetaMemory:
             f"EXPERIMENTS:\n{self._records_digest(records)}\n\n"
             'Reply as JSON: {"insights": [{'
             '"insight_id": str (reuse an existing id to update it, else omit for a new one), '
-            '"category": "lora_rank"|"learning_rate"|"augmentation"|"loss_fn"|"other", '
+            '"category": str (short axis label, e.g. "lora_rank", "learning_rate", "loss_fn", "other"), '
             '"pattern": str (e.g. "lora_rank=32 outperforms 64 at lr=1e-4"), '
             '"confidence": float (0-1, higher when more runs agree), '
             '"supporting_run_ids": [str], "contradicting_run_ids": [str]}]}'

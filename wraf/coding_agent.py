@@ -774,7 +774,9 @@ _SYS_CHANGE_DIFF = (
 )
 
 
-def call_coding_agent(change_spec: str, target_file_hint: str | None = None) -> dict:
+def call_coding_agent(
+    change_spec: str, target_file_hint: str | None = None, task_id: str = ""
+) -> dict:
     """Tool wrapper: implement ``change_spec`` directly on a fresh git branch.
 
     This is the chat orchestrator's fast path — it does NOT enter the Hypothesis
@@ -840,6 +842,7 @@ def call_coding_agent(change_spec: str, target_file_hint: str | None = None) -> 
         "scientific_verdict": result["diff_summary"],
         "duration_seconds": round(time.time() - started, 3),
         "hyperparameters": {},
+        "task": task_id,
         "source": "chat-orchestrator",
     }
     try:
@@ -855,6 +858,7 @@ def execute_change(
     change_spec: str,
     target_file_hint: str | None = None,
     require_approval: bool = False,
+    task_id: str = "",
 ) -> dict:
     """Unified coding entry point.
 
@@ -866,7 +870,7 @@ def execute_change(
     Both paths: create isolated branch → generate diff → apply → validate →
     commit → append to ledger. Returns {"status", "branch", "diff_summary"}.
     """
-    return call_coding_agent(change_spec, target_file_hint)
+    return call_coding_agent(change_spec, target_file_hint, task_id=task_id)
 
 
 def _run_change(

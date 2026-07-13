@@ -20,6 +20,10 @@ class ExperimentRecord:
     scientific_verdict: str
     duration_seconds: float
     hyperparameters: dict = field(default_factory=dict)
+    # Task the run belongs to ("" = legacy/untagged record from before tasks
+    # were stamped) and which entry point produced it (autopilot | chat | ...).
+    task: str = ""
+    source: str = "autopilot"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -39,6 +43,8 @@ class ExperimentRecord:
             "scientific_verdict": "",
             "duration_seconds": 0.0,
             "hyperparameters": {},
+            "task": "",
+            "source": "autopilot",
         }
         fields.update({k: payload.get(k, default) for k, default in fields.items()})
         return cls(**fields)
@@ -46,11 +52,18 @@ class ExperimentRecord:
 
 @dataclass
 class ExperimentMemory:
-    """Append-only JSONL history of every experiment WRAF runs."""
+    """Append-only JSONL history of every experiment WRAF runs.
+
+    When ``task`` is set, every read is scoped to that task's records; legacy
+    untagged records (``task == ""``) are excluded so one task's history can
+    never contaminate another's reasoning. The ledger file itself is shared
+    and never rewritten — scoping happens on read.
+    """
 
     workspace: Path
     primary_metric: str
     higher_is_better: bool = True
+    task: str = ""
     log_name: str = "experiment_log.jsonl"
     _records: list[ExperimentRecord] = field(default_factory=list)
 
@@ -64,7 +77,10 @@ class ExperimentMemory:
         print(f"[memory] appended record {record.record_id} status={record.status}")
 
     def load_all(self) -> list[ExperimentRecord]:
-        self._records = [ExperimentRecord.from_dict(r) for r in read_jsonl(self.log_path)]
+        records = [ExperimentRecord.from_dict(r) for r in read_jsonl(self.log_path)]
+        if self.task:
+            records = [r for r in records if r.task == self.task]
+        self._records = records
         return list(self._records)
 
     def best_runs(self, n: int = 5) -> list[ExperimentRecord]:

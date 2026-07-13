@@ -220,7 +220,11 @@ def orchestrate_chat(message: str, history: list[dict] | None = None, task_spec=
             last_tool_result = {"findings": findings}
         else:  # execute
             change_spec, file_hint = _split_execute_args(args)
-            result = call_coding_agent(change_spec, target_file_hint=file_hint)
+            result = call_coding_agent(
+                change_spec,
+                target_file_hint=file_hint,
+                task_id=task_spec.task_id if task_spec is not None else "",
+            )
             desc = _describe_code_result(result)
             tool_log.append({"tool": "execute", "args": args, "result": desc})
             accumulated_context += f"\n\nEXECUTION RESULT:\n{desc}"

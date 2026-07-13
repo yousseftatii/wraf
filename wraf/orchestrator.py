@@ -98,9 +98,17 @@ class Orchestrator:
             )
         self.repo_profile = profile
         self.memory = ExperimentMemory(
-            self.workspace, profile.primary_metric, profile.higher_is_better
+            self.workspace,
+            profile.primary_metric,
+            profile.higher_is_better,
+            task=self.task_spec.task_id if self.task_spec is not None else "",
         )
-        self.meta_memory = MetaMemory(self.workspace, self.llm, self.memory)
+        self.meta_memory = MetaMemory(
+            self.workspace,
+            self.llm,
+            self.memory,
+            task=self.task_spec.task_id if self.task_spec is not None else "",
+        )
         self.report = ReportWriter(self.workspace, self.llm, self.memory)
         self.report.initialize(profile)
         self.ui.report_path = self.report.report_path
@@ -463,6 +471,8 @@ class Orchestrator:
             scientific_verdict=self._verdict(hypothesis, result, beat),
             duration_seconds=result.duration_seconds,
             hyperparameters=dict(getattr(hypothesis, "hyperparameters", {}) or {}),
+            task=self.task_spec.task_id if self.task_spec is not None else "",
+            source=getattr(hypothesis, "source", "autopilot") or "autopilot",
         )
 
     def _verdict(self, hypothesis: Hypothesis, result: RunResult, beat: bool) -> str:
@@ -516,6 +526,7 @@ class Orchestrator:
             beat_baseline=False,
             scientific_verdict="Cycle aborted by unhandled exception; see logs.",
             duration_seconds=0.0,
+            task=self.task_spec.task_id if self.task_spec is not None else "",
         )
         self.memory.append(record)
 
