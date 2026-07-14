@@ -1,5 +1,5 @@
 task_id: rfs
-display_name: "CommRad RF Signal Classification"
+display_name: "RFS RF Device Fingerprinting"
 modality: vision
 
 data:
@@ -7,26 +7,43 @@ data:
   raw_path: _external/datasets/rfs
   sample_key: image
   label_key: label
-  preprocess_script: preprocessing/preprocess_rfs.py
+  # WRAF-side adapter: the raw data is one subfolder per device (PNG
+  # spectrograms), which the vendored preprocessing/preprocess_rfs.py cannot
+  # consume (it expects a flat dir of <signal-class>_<n>.png files). This
+  # project-relative script produces the identical WavesFM h5 format.
+  preprocess_script: wraf/preprocessing/rfs_spectrograms.py
   preprocess_args: {}
   preprocess_check: _external/datasets/rfs.h5
 
 model:
-  architecture: vit_multi_base
-  num_classes: 20
-  fixed_cli: {model: vit_multi_base, use-conditional-ln: true, lora: true}
+  # The only available checkpoint (wavesfm-v1p0.pth) is a vit_multi_small
+  # shared encoder (8 blocks, dim 256, IQ-pretrained). vit_multi_base would
+  # load nothing from it, so the vision task reuses the small shared encoder
+  # with a fresh vision patch-embed stem (the checkpoint has no vision stem).
+  architecture: vit_multi_small
+  num_classes: 19
+  fixed_cli: {model: vit_multi_small, use-conditional-ln: true, lora: true}
   tunable_defaults: {lora-rank: 32, lora-alpha: 32, epochs: 20,
                      batch-size: 64}
-  safe_to_modify: [patch_embed, pos_embed_2d, head, norm]
-  do_not_touch: [iq_segment_embed, iq_segment, antenna_pe]
+  safe_to_modify: [vis_patch_embed, head, norm]
+  do_not_touch: [iq_segment_embed, iq_ant_embed, iq_time_pos_embed]
 
 metric:
   name: "Mean Per-Class Accuracy"
-  stdout_key: mean_per_class_acc
+  # WavesFM's engine prints/logs classification quality as `pca` (mean
+  # per-class accuracy) for every classification task — the results parser
+  # must scan for that key, not a task-specific alias.
+  stdout_key: pca
   higher_is_better: true
-  baseline_lp: 0.428
-  baseline_ft: 0.834
-  baseline_lora: 0.845
+  # Baselines are UNMEASURED for this 19-class device dataset (the previous
+  # 0.428/0.834/0.845 values were CommRad 20-signal-class figures and do not
+  # apply). baseline_lp is a real frozen-feature linear-probe measurement
+  # (final block 7, best of norm {on,off} = norm off, seed 42, 10 epochs).
+  # FT/LoRA are conservative placeholders equal to the LP floor until a real
+  # fine-tune baseline run is done.
+  baseline_lp: 0.3831
+  baseline_ft: 0.3831
+  baseline_lora: 0.3831
   unit: null
 
 search_space:
@@ -45,24 +62,27 @@ blacklisted_flags:
     Runs appear to train but show pure initialization drift.
 
 orchestrator_context: |
-  Task: RF spectrogram image classification. 20 classes: ads-b, airband,
-  ais, automatic-picture-transmission, bluetooth, cellular,
-  digital-audio-broadcasting, digital-speech-decoder, fm, lora, morse,
-  on-off-keying, packet, pocsag, Radioteletype, remote-keyless-entry,
-  RS41-Radiosonde, sstv, vor, wifi. Input: 224x224 grayscale spectrogram.
-  Regime: LoRA fine-tuning only. Valid hypothesis axes: LoRA rank/alpha,
-  learning rate schedule, intermediate block selection (extract features
-  from block N instead of final block), normalization before head,
-  label smoothing. Do not propose layer-decay.
+  Task: RF device fingerprinting from spectrogram images. 19 device classes
+  (radio models): COBRAMR-678, COBRAMR-931, ICOM IC-2687, ICOM IC-2715,
+  ICOM IC-2755, ICOM IC-2784, ICOM IC-2785, Retevis-547, Retevis-622,
+  Samcom-316, Samcom-620, Samcom-040, Samcom-062, Samcom-103, Samcom-154,
+  Samcom-158, Samcom-772, Uniden Atlantis-0799, Uniden Atlantis-100. Input:
+  224x224 grayscale spectrogram. Regime: LoRA fine-tuning of a shared ViT
+  encoder (small, dim 256, 8 blocks) with a vision patch-embed stem. Valid
+  hypothesis axes: LoRA rank/alpha, learning rate schedule, intermediate
+  block selection (extract features from block N instead of the final block),
+  normalization before head, label smoothing. Do not propose layer-decay.
 
 search_context: |
-  Domain: RF spectrogram classification, vision transformer fine-tuning
-  on wireless signals. Venues: ICASSP, IEEE TWC, ICLR, NeurIPS.
-  Keywords: spectrogram classification, ViT fine-tuning, transfer
-  learning, RF signals, wireless foundation model.
+  Domain: RF device fingerprinting, radio transmitter identification from
+  spectrograms, vision transformer fine-tuning on wireless signals. Venues:
+  ICASSP, IEEE TWC, IEEE TIFS, ICLR, NeurIPS. Keywords: RF fingerprinting,
+  transmitter identification, spectrogram classification, ViT fine-tuning,
+  transfer learning, wireless foundation model.
 
 coding_context: |
-  Modality: vision. Stem: PatchEmbed 2D, 16x16 patches, 196 tokens.
-  Pooling: CLS token (index 0). LoRA targets: attention q/v projections.
-  Safe to modify: patch_embed, pos_embed_2d, head, norm.
-  Never touch: iq_segment_embed, iq_segment, antenna_pe.
+  Modality: vision. Stem: PatchEmbed 2D, 16x16 patches over a 224x224
+  grayscale input. Pooling: CLS token (index 0). Shared encoder: 8 blocks,
+  dim 256. LoRA targets: attention q/v projections. Safe to modify:
+  vis_patch_embed, head, norm. Never touch the IQ stem modules
+  (iq_segment_embed, iq_ant_embed, iq_time_pos_embed).

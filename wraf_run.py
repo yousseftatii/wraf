@@ -68,9 +68,20 @@ def _ensure_dataset_ready(repo_path: str, spec: TaskSpec | None) -> None:
     # Raw data location: the task YAML is authoritative; the env var is an override.
     raw = env_str("WRAF_RAW_DATA_PATH", "") or str(spec.data.raw_abs() or "")
 
+    # A preprocess_script may live in the WRAF project (a WRAF-side adapter for a
+    # dataset the target repo's own scripts can't consume) or in the target repo.
+    # Prefer a project-relative script when it resolves to a real file; otherwise
+    # fall back to the repo-relative path DatasetPreprocessor joins to repo_path.
+    from wraf.task_loader import resolve_path
+
+    script_candidate = resolve_path(spec.data.preprocess_script)
+    script_path = (
+        str(script_candidate) if script_candidate.is_file() else spec.data.preprocess_script
+    )
+
     prep = DatasetPreprocessor(
         repo_path=repo_path,
-        script_path=spec.data.preprocess_script,
+        script_path=script_path,
         data_path=raw,
         output_path=output,
         extra_args=spec.data.preprocess_args,
