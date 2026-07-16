@@ -45,6 +45,16 @@ class ReportWriter:
                 "next_steps": "Awaiting the first approved hypothesis.",
             }
             self._save(state)
+        elif (
+            repo_profile.baseline_result is not None
+            and state.get("baseline_value") != repo_profile.baseline_result
+        ):
+            # Re-anchor on startup: the profile (task YAML baseline, normalized
+            # to the trainer's percent scale, or a measured value persisted by
+            # the analyst) is authoritative. Pre-existing state files may hold
+            # None or a stale pre-normalization fraction-scale value.
+            state["baseline_value"] = repo_profile.baseline_result
+            self._save(state)
         print(f"[report] initialized at {self.report_path}")
 
     def set_baseline(self, value: float | None, summary: str = "") -> None:

@@ -17,6 +17,22 @@ _TASKS_DIR = Path(__file__).resolve().parent / "tasks"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _normalize_baseline(value: float) -> float:
+    """Normalize a YAML baseline to the trainer's 0-100 percent metric scale.
+
+    The task YAMLs record baselines as fractions of 1 (e.g. 0.565), but the
+    trainer (WavesFM engine.py) reports pca/acc on a 0-100 percent scale
+    ("[done] ... best pca=56.5000") and parsed run values keep that scale.
+    Comparing across scales made every beats-baseline check trivially true
+    (56.5 > 0.565), so baselines are converted once, HERE at load time — call
+    sites always see the trainer's scale. Values > 1.0 are assumed to already
+    be percent and pass through unchanged; 0.0 means "unset" and stays 0.0.
+    Rounded to keep float dust (0.565 * 100 -> 56.49999...) out of prompts,
+    reports, and comparisons.
+    """
+    return round(value * 100.0, 6) if 0.0 < value <= 1.0 else value
+
+
 def resolve_path(rel: str) -> Path:
     """Resolve a task-YAML path against the WRAF project root.
 
@@ -169,9 +185,9 @@ def _build_spec(payload: dict) -> TaskSpec:
             name=str(metric.get("name", "")),
             stdout_key=str(metric.get("stdout_key", "")),
             higher_is_better=bool(metric.get("higher_is_better", True)),
-            baseline_lp=float(metric.get("baseline_lp", 0.0)),
-            baseline_ft=float(metric.get("baseline_ft", 0.0)),
-            baseline_lora=float(metric.get("baseline_lora", 0.0)),
+            baseline_lp=_normalize_baseline(float(metric.get("baseline_lp", 0.0))),
+            baseline_ft=_normalize_baseline(float(metric.get("baseline_ft", 0.0))),
+            baseline_lora=_normalize_baseline(float(metric.get("baseline_lora", 0.0))),
             unit=metric.get("unit"),
         ),
         search_space=dict(payload.get("search_space") or {}),
@@ -180,3 +196,20 @@ def _build_spec(payload: dict) -> TaskSpec:
         search_context=str(payload.get("search_context", "")),
         coding_context=str(payload.get("coding_context", "")),
     )
+
+
+if __name__ == "__main__":
+    # Unit-style scale check (python -m wraf.task_loader): every task's baselines
+    # must land on the trainer's 0-100 percent scale after normalization.
+    for _tid in list_available_tasks():
+        _m = load_task(_tid).metric
+        for _name, _v in (
+            ("baseline_lp", _m.baseline_lp),
+            ("baseline_ft", _m.baseline_ft),
+            ("baseline_lora", _m.baseline_lora),
+        ):
+            assert 1.0 < _v <= 100.0, (
+                f"{_tid}.{_name}={_v} is not on the 0-100 percent scale"
+            )
+        print(f"[ok] {_tid}: lp={_m.baseline_lp} ft={_m.baseline_ft} "
+              f"lora={_m.baseline_lora} (percent scale)")

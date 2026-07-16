@@ -31,6 +31,9 @@ metric:
   name: "Mean Per-Class Accuracy"
   stdout_key: pca
   higher_is_better: true
+  # Baselines are written as fractions in YAML but the trainer reports pca on
+  # a 0-100 percent scale; task_loader normalizes these to percent (x100) at
+  # load time, so TaskSpec consumers always see e.g. 84.5, never 0.845.
   baseline_lp: 0.428
   baseline_ft: 0.834
   baseline_lora: 0.845
