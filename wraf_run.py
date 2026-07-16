@@ -48,6 +48,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-cycles", type=int, default=_env_int("WRAF_MAX_CYCLES"), help="Stop after this many cycles.")
     p.add_argument("--target-metric", type=float, default=_env_float("WRAF_TARGET_METRIC"), help="Stop when best primary metric reaches this value.")
     p.add_argument("--max-hours", type=float, default=_env_float("WRAF_MAX_HOURS"), help="Stop after this many wall-clock hours.")
+    p.add_argument(
+        "--max-training-gpu-hours",
+        type=float,
+        default=_env_float("WRAF_MAX_TRAINING_GPU_HOURS"),
+        help="Stop once cumulative training-subprocess time reaches this many "
+        "hours (GPU time only — excludes LLM calls, search, git, idle). "
+        "Comparable to the random-search benchmark's GPU-hours.",
+    )
     p.add_argument("--n-hypotheses", type=int, default=_env_int("WRAF_N_HYPOTHESES") or 3, help="Hypotheses proposed per batch.")
     p.add_argument("--no-merge-winners", action="store_false", dest="merge_winners", help="Do not merge winning branches.")
     p.add_argument("--keep-losing-branches", action="store_true", help="Keep branches that do not beat baseline.")
@@ -131,6 +139,8 @@ def _banner(repo_path: str, profile, ui_url: str, config: WRAFConfig, mode: str 
         stops.append(f"target={config.target_metric_value}")
     if config.max_wall_time_seconds is not None:
         stops.append(f"max_hours={config.max_wall_time_seconds / 3600:.2f}")
+    if config.max_training_gpu_hours is not None:
+        stops.append(f"max_training_gpu_hours={config.max_training_gpu_hours:g}")
     print("=" * 68)
     print("WRAF — Wireless Research Agent Framework")
     print("=" * 68)
@@ -243,6 +253,7 @@ def main() -> None:
         measure_baseline=args.measure_baseline,
         re_analyze=args.re_analyze,
         auto_approve=args.auto_approve,
+        max_training_gpu_hours=args.max_training_gpu_hours,
     )
 
     orchestrator = Orchestrator(

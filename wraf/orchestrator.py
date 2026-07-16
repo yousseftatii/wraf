@@ -39,6 +39,11 @@ class WRAFConfig:
     # the UI gate. Opt-in via --auto-approve only; never the default. Chat mode
     # and manually-gated autopilot are unaffected when False.
     auto_approve: bool = False
+    # Stop once cumulative TRAINING-subprocess time (GPU time, excluding LLM
+    # calls / search / git / idle) reaches this many hours. None = no limit.
+    # This is the number comparable to the random-search benchmark's GPU-hours;
+    # max_wall_time_seconds measures everything and is a different quantity.
+    max_training_gpu_hours: float | None = None
 
 
 class Orchestrator:
@@ -79,6 +84,10 @@ class Orchestrator:
         self.branches = BranchManager(self.repo_path)
         self.report: ReportWriter | None = None
         self._start_time = 0.0
+        # Cumulative duration of training subprocesses only (RunResult
+        # .duration_seconds) — the GPU-hours figure the random-search
+        # comparison uses. Wall-clock elapsed is tracked separately.
+        self._training_gpu_seconds = 0.0
         self._baseline: float | None = None
         self._meta_interval = self._read_meta_interval()
         self._chat_runs = 0
@@ -262,6 +271,9 @@ class Orchestrator:
         run_id = str(uuid.uuid4())
         self.ui.mark_stage("Training", "running")
         result = self.runner.run(hypothesis, branch, run_id)
+        self._training_gpu_seconds += result.duration_seconds
+        print(f"[orch] training GPU-hours so far: {self._training_gpu_seconds / 3600:.2f} "
+              f"(this run: {result.duration_seconds:.1f}s)")
         self.ui.mark_stage("Training", "done" if result.status == "success" else "error")
         beat = self._beats_baseline(result.primary_value)
         record = self._build_record(hypothesis, result, beat)
@@ -427,6 +439,7 @@ class Orchestrator:
         self.branches.apply_changes(branch, [], baseline_hypo)
         run_id = str(uuid.uuid4())
         result = self.runner.run(baseline_hypo, branch, run_id)
+        self._training_gpu_seconds += result.duration_seconds  # baseline runs cost GPU too
         if result.primary_value is not None:
             self._baseline = result.primary_value
             self.repo_profile.baseline_result = result.primary_value
@@ -584,6 +597,17 @@ class Orchestrator:
             elapsed = time.time() - self._start_time
             if elapsed >= self.config.max_wall_time_seconds:
                 print(f"[orch] stopping: elapsed {elapsed:.0f}s >= {self.config.max_wall_time_seconds:.0f}s")
+                return True
+        if self.config.max_training_gpu_hours is not None:
+            training_h = self._training_gpu_seconds / 3600
+            if training_h >= self.config.max_training_gpu_hours:
+                wall_h = (time.time() - self._start_time) / 3600
+                print(
+                    "[orch] stopping: training GPU budget reached — "
+                    f"training GPU-hours={training_h:.2f} >= {self.config.max_training_gpu_hours:g}. "
+                    f"Total wall-clock elapsed={wall_h:.2f} h (a separate number: wall-clock also "
+                    "counts LLM reasoning, literature search, git, and idle time)."
+                )
                 return True
         if self.config.target_metric_value is not None and self.memory is not None:
             best = self.memory.best_value()
