@@ -1,4 +1,10 @@
-"""RFS device-fingerprinting preprocessor (subfolder-per-class spectrograms).
+"""NOTE: built for an earlier, INCORRECT read of the RFS dataset (a stale
+Zenodo download that turned out to be per-device RF fingerprinting data, not
+the real 20-class CommRad signal set). Not currently used by rfs.yaml — the
+authoritative rfs.h5 is supplied pre-built. Kept as reference in case a future
+dataset needs similar subfolder-per-class -> h5 handling.
+
+RFS device-fingerprinting preprocessor (subfolder-per-class spectrograms).
 
 The raw RFS dataset is laid out as one subfolder per radio device, each holding
 PNG spectrograms (``COBRAMR-678/COB-MR (100).png`` …). The vendored

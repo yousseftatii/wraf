@@ -61,9 +61,19 @@ def parse_args() -> argparse.Namespace:
 
 def _ensure_dataset_ready(repo_path: str, spec: TaskSpec | None) -> None:
     """Preprocess the task's dataset once, if the task needs it and it's missing."""
-    if spec is None or not spec.data.preprocess_script:
+    if spec is None:
         return
     check = spec.data.check_abs()
+    if not spec.data.preprocess_script:
+        # Dataset is pre-built (e.g. supplied directly by the target repo's
+        # maintainer) — nothing to run, just confirm the file is really there.
+        if not (check.is_file() and check.stat().st_size > 0):
+            raise SystemExit(
+                f"[wraf] FATAL: {spec.task_id} dataset is pre-built (no preprocess_script) "
+                f"but {check} is missing or empty."
+            )
+        print(f"[wraf] {spec.display_name} dataset is pre-built; skipping preprocessing")
+        return
     output = spec.data.h5_abs()
     # Raw data location: the task YAML is authoritative; the env var is an override.
     raw = env_str("WRAF_RAW_DATA_PATH", "") or str(spec.data.raw_abs() or "")
