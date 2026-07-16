@@ -35,6 +35,10 @@ class WRAFConfig:
     keep_losing_branches: bool = False
     measure_baseline: bool = True
     re_analyze: bool = False
+    # Headless autopilot: approve each generated hypothesis without blocking on
+    # the UI gate. Opt-in via --auto-approve only; never the default. Chat mode
+    # and manually-gated autopilot are unaffected when False.
+    auto_approve: bool = False
 
 
 class Orchestrator:
@@ -300,6 +304,14 @@ class Orchestrator:
             self.ui.mark_stage("Search", "done")
             self.ui.mark_stage("Scoring", "done")
             self.ui.mark_stage("Approval", "running")
+            if self.config.auto_approve:
+                # Headless mode (--auto-approve): approve the single generated
+                # hypothesis instead of blocking on the UI. present() already
+                # ran, and decide() records the approval exactly like a click
+                # would, so the dashboard reflects the decision identically.
+                self.ui.decide(hypothesis.id, True, note="auto-approved (headless)")
+                print(f"[orch] auto-approved: {hypothesis.title}")
+                return hypothesis
             approved = self.ui.wait_for_batch_resolution()
             if approved is not None:
                 notes = self.ui.rejection_notes()
@@ -399,10 +411,16 @@ class Orchestrator:
         print("[orch] no baseline known; requesting approval to measure it")
         baseline_hypo = self._baseline_hypothesis()
         self.ui.present([baseline_hypo])
-        approved = self.ui.wait_for_batch_resolution()
-        if approved is None:
-            print("[orch] baseline measurement rejected; first successful run will define baseline")
-            return
+        if self.config.auto_approve:
+            # Same headless gate as _propose_and_gate: without this, an
+            # unattended run with no known baseline would block here forever.
+            self.ui.decide(baseline_hypo.id, True, note="auto-approved (headless)")
+            print(f"[orch] auto-approved: {baseline_hypo.title}")
+        else:
+            approved = self.ui.wait_for_batch_resolution()
+            if approved is None:
+                print("[orch] baseline measurement rejected; first successful run will define baseline")
+                return
 
         self.ui.set_status("running")
         branch = self.branches.create_branch(baseline_hypo)

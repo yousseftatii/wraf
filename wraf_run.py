@@ -53,6 +53,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--keep-losing-branches", action="store_true", help="Keep branches that do not beat baseline.")
     p.add_argument("--no-baseline", action="store_false", dest="measure_baseline", help="Skip baseline measurement step.")
     p.add_argument("--re-analyze", action="store_true", help="Force re-analysis of the repo (ignore cache).")
+    p.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Headless autopilot: approve each generated hypothesis without the "
+        "UI gate. Off by default; chat mode is unaffected.",
+    )
     args = p.parse_args()
     if not args.repo_path:
         p.error("A repo path is required (pass --repo-path or set WRAF_REPO_PATH).")
@@ -236,6 +242,7 @@ def main() -> None:
         keep_losing_branches=args.keep_losing_branches,
         measure_baseline=args.measure_baseline,
         re_analyze=args.re_analyze,
+        auto_approve=args.auto_approve,
     )
 
     orchestrator = Orchestrator(
