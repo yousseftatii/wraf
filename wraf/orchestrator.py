@@ -221,7 +221,11 @@ class Orchestrator:
         self.ui.append_chat("user", prompt)
         result = orchestrate_chat(prompt, self._chat_history, task_spec=self.task_spec)
         self._chat_history.append({"role": "user", "content": prompt})
-        self._chat_history.append({"role": "assistant", "content": result["response"]})
+        # ``tool`` records which tool (if any) served this turn, so later turns
+        # can tell whether a research call already happened in this session.
+        self._chat_history.append(
+            {"role": "assistant", "content": result["response"], "tool": result.get("tool_used")}
+        )
         self.ui.mark_stage("Reasoning", "done")
         tool = result.get("tool_used")
         if tool == "research":
@@ -239,10 +243,16 @@ class Orchestrator:
         meta_summary = (
             self.meta_memory.summarize_meta_for_llm() if self.meta_memory is not None else ""
         )
+        # Structured insights (with machine-readable confidence) let the
+        # hypothesis engine decide whether this cycle needs a literature
+        # search at all — the summary string above is prompt-only.
+        meta_insights = (
+            self.meta_memory.load_all_insights() if self.meta_memory is not None else []
+        )
         print("[orch] history summary:\n" + history_summary)
 
         self.ui.mark_stage("Reasoning", "running")
-        hypothesis = self._propose_and_gate(history, history_summary, meta_summary)
+        hypothesis = self._propose_and_gate(history, history_summary, meta_summary, meta_insights)
         if hypothesis is None:
             self.ui.mark_stage("Approval", "done")
             return False
@@ -296,6 +306,7 @@ class Orchestrator:
         history: list[ExperimentRecord],
         history_summary: str = "",
         meta_summary: str = "",
+        meta_insights: list | None = None,
     ) -> Hypothesis | None:
         assert self.repo_profile is not None
         for attempt in range(_MAX_REJECTION_RETRIES + 1):
@@ -307,6 +318,7 @@ class Orchestrator:
                     history_summary=history_summary,
                     meta_summary=meta_summary,
                     task_spec=self.task_spec,
+                    meta_insights=meta_insights,
                 )
             except RuntimeError as exc:
                 print(f"[orch] no hypothesis generated (attempt {attempt + 1}): {exc}")

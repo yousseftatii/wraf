@@ -131,6 +131,28 @@ def _repo_context_hint(repo_hits: list[dict]) -> str:
     return ", ".join(n for n in names if n)[:160]
 
 
+def _is_direct_execute_request(message: str, history: list[dict] | None) -> bool:
+    """True only for messages that are unambiguous code-change requests.
+
+    Gate for skipping the upfront RAG gather (a soft optimization — when in
+    doubt, False and the gather runs exactly as before). Requires all of:
+    - an explicit trailing ``file=<path>`` hint (the execute-args convention),
+    - enough words to be a complete change spec, not a fragment,
+    - no research tool call earlier in this session (research implies an
+      investigate-then-act flow where retrieved context still grounds the
+      next dispatch decision). History entries carry a ``tool`` field when
+      the orchestrator recorded one; absent fields count as no research.
+    """
+    if not message or _FILE_HINT_RE.search(message.strip()) is None:
+        return False
+    if len(message.split()) < 6:
+        return False
+    for turn in history or []:
+        if str(turn.get("tool") or "") == "research":
+            return False
+    return True
+
+
 def _split_execute_args(args: str) -> tuple[str, str | None]:
     hint_match = _FILE_HINT_RE.search(args)
     if hint_match:
@@ -160,9 +182,19 @@ def orchestrate_chat(message: str, history: list[dict] | None = None, task_spec=
     if not text:
         return {"response": "Say something to get started.", "tool_used": None, "tool_result": None}
 
-    repo_hits = query_repo_code(text, k=5)
-    lit_hits = query_collection(LITERATURE_COLLECTION, text, k=5)
-    accumulated_context = _format_context(repo_hits, lit_hits)
+    if _is_direct_execute_request(text, history):
+        # Soft cost optimization: an unambiguous, self-contained change request
+        # gains nothing from the upfront RAG gather — the execute path feeds
+        # only the change spec + file hint to the coding agent. The system
+        # prompt's empty-context rule then forces a tool call, so correctness
+        # of dispatch is preserved.
+        print("[chat] skipping upfront RAG gather: direct execute request with file hint")
+        repo_hits, lit_hits = [], []
+        accumulated_context = "No retrieved context (direct execute request)."
+    else:
+        repo_hits = query_repo_code(text, k=5)
+        lit_hits = query_collection(LITERATURE_COLLECTION, text, k=5)
+        accumulated_context = _format_context(repo_hits, lit_hits)
     if task_spec is not None and task_spec.search_context.strip():
         accumulated_context = (
             f"TASK DOMAIN:\n{task_spec.search_context.strip()}\n\n" + accumulated_context
@@ -253,6 +285,7 @@ def orchestrate_autopilot_step(
     history_summary: str = "",
     meta_summary: str = "",
     task_spec=None,
+    meta_insights: list | None = None,
 ) -> "Hypothesis":  # type: ignore[name-defined]
     """Autopilot mode entry point: identify one novelty gap, return ONE Hypothesis.
 
@@ -280,6 +313,7 @@ def orchestrate_autopilot_step(
         n_hypotheses=1,
         history_summary=history_summary,
         meta_summary=combined_meta,
+        meta_insights=meta_insights,
     )
     if not results:
         raise RuntimeError("orchestrate_autopilot_step: no hypothesis generated")

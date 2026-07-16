@@ -150,8 +150,15 @@ class HypothesisEngine:
         n_hypotheses: int = 3,
         history_summary: str = "",
         meta_summary: str = "",
+        meta_insights: list | None = None,
     ) -> list[Hypothesis]:
-        findings = self._gather_literature(repo_profile)
+        grounded_axis = self._grounded_untried_axis(meta_insights or [], experiment_history)
+        if grounded_axis is not None:
+            print("[hypo] skipping literature search, sufficient ledger/meta grounding "
+                  f"(high-confidence pattern on untried axis: {grounded_axis})")
+            findings: list[SearchResult] = []
+        else:
+            findings = self._gather_literature(repo_profile)
         attempted = [r.hypothesis_title for r in experiment_history]
         raw = self._synthesize(
             repo_profile, findings, attempted, n_hypotheses, history_summary, meta_summary
@@ -163,6 +170,39 @@ class HypothesisEngine:
         top = candidates[:n_hypotheses]
         print(f"[hypo] generated {len(candidates)} candidates, returning top {len(top)}")
         return top
+
+    def _grounded_untried_axis(
+        self, insights: list, history: list[ExperimentRecord]
+    ) -> str | None:
+        """Search-space axis justifying a literature-free cycle, or None.
+
+        Cost gate (selective agent invocation): the literature search step is
+        skipped ONLY when an established meta-insight with confidence > 0.7
+        targets a concrete search-space axis that still has untried candidate
+        values, and there is real run history to synthesize from — i.e. the
+        ledger + pattern already ground the next hypothesis. Conservative by
+        construction: no task, no insights, no history, unknown axis, or a
+        fully-explored axis all return None, and the engine searches exactly
+        as before.
+        """
+        if self.task_spec is None or not insights or not history:
+            return None
+        space = {
+            _norm_key(flag): {str(v) for v in values}
+            for flag, values in self.task_spec.search_space.items()
+        }
+        tried: dict[str, set[str]] = {}
+        for record in history:
+            for key, value in (record.hyperparameters or {}).items():
+                tried.setdefault(_norm_key(key), set()).add(str(value))
+        for insight in insights:
+            confidence = float(getattr(insight, "confidence", 0.0) or 0.0)
+            axis = _norm_key(str(getattr(insight, "category", "")))
+            if confidence <= 0.7 or axis not in space:
+                continue
+            if space[axis] - tried.get(axis, set()):
+                return axis
+        return None
 
     # ------------------ literature ------------------
     def _gather_literature(self, repo_profile: RepoProfile) -> list[SearchResult]:
@@ -549,6 +589,11 @@ class HypothesisEngine:
 
 def _path_parts(path: str) -> list[str]:
     return path.replace("\\", "/").split("/")
+
+
+def _norm_key(flag: str) -> str:
+    """Normalize a flag/axis label for comparison (lora_rank == lora-rank)."""
+    return str(flag).strip().lower().lstrip("-").replace("_", "-")
 
 
 _STOPWORDS = frozenset(
