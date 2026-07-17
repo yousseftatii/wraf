@@ -79,6 +79,37 @@ def _norm_key(flag: object) -> str:
     return str(flag).strip().lstrip("-").replace("_", "-")
 
 
+def _remap_pretrained_stem_keys(state: dict, model: nn.Module) -> dict:
+    """Remap the pretraining checkpoint's vision-stem keys onto this model.
+
+    The WavesFM pretraining model holds per-modality patch embeds in a module
+    container, so wavesfm-v1p0.pth stores the PRETRAINED vision stem as
+    ``vis_patch_embed.0.proj.*`` — while ModalityAdapterViT holds a bare
+    PatchEmbed at ``vis_patch_embed.proj.*``. A plain strict=False load
+    silently drops the pretrained stem into unexpected_keys and leaves the
+    model's stem at random init, which produced near-chance frozen-probe
+    results (rfs ~9% pca, traced 2026-07-17). Remapping is guarded: only when
+    the flat target exists in this model, the checkpoint does not already
+    provide it directly, and shapes match exactly.
+    """
+    model_state = model.state_dict()
+    remapped = dict(state)
+    prefix, flat_prefix = "vis_patch_embed.0.", "vis_patch_embed."
+    for key, tensor in state.items():
+        if not key.startswith(prefix):
+            continue
+        flat = flat_prefix + key[len(prefix):]
+        if flat in remapped or flat not in model_state:
+            continue
+        if tuple(model_state[flat].shape) != tuple(tensor.shape):
+            print(f"[probe] NOT remapping {key} -> {flat}: shape mismatch "
+                  f"{tuple(tensor.shape)} vs {tuple(model_state[flat].shape)}")
+            continue
+        remapped[flat] = tensor
+        print(f"[probe] remapped pretrained stem key: {key} -> {flat}")
+    return remapped
+
+
 def load_backbone(spec: TaskSpec, repo: Path, device: torch.device) -> nn.Module:
     """Build the model via the target repo's own factory and load the checkpoint."""
     sys.path.insert(0, str(repo))
@@ -124,11 +155,21 @@ def load_backbone(spec: TaskSpec, repo: Path, device: torch.device) -> nn.Module
         raise SystemExit(f"[probe] FATAL: WRAF_WEIGHTS_PATH is unset or missing: {weights!r}")
     ckpt = torch.load(weights, map_location="cpu", weights_only=False)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    state = _remap_pretrained_stem_keys(state, model)
     msg = model.load_state_dict(state, strict=False)
     print(
         f"[probe] loaded checkpoint {weights} "
         f"(missing={len(msg.missing_keys)}, unexpected={len(msg.unexpected_keys)})"
     )
+    # A frozen-backbone probe is only meaningful if everything but the head
+    # came from the checkpoint. Anything else missing stays frozen at RANDOM
+    # init and silently poisons every block's features — say so loudly.
+    non_head_missing = [k for k in msg.missing_keys if not k.startswith("head.")]
+    if non_head_missing:
+        print(
+            "[probe] WARNING: non-head parameters NOT found in the checkpoint "
+            f"(frozen at random init): {non_head_missing}"
+        )
 
     model.eval()
     for param in model.parameters():

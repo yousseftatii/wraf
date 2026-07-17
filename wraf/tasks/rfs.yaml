@@ -15,10 +15,14 @@ data:
 
 model:
   # The only available checkpoint (wavesfm-v1p0.pth) is a vit_multi_small
-  # shared encoder (8 blocks, dim 256, IQ-pretrained). vit_multi_base would
-  # load nothing from it, so the vision task reuses the small shared encoder
-  # with a fresh vision patch-embed stem (the checkpoint has no vision stem).
-  # (Independent of the dataset fix above — a checkpoint-compatibility fact.)
+  # shared encoder (8 blocks, dim 256, jointly IQ+vision pretrained).
+  # vit_multi_base would load nothing from it. CORRECTION (2026-07-17): the
+  # checkpoint DOES contain a pretrained vision patch-embed stem — stored as
+  # vis_patch_embed.0.proj.* (pretraining kept stems in a module container),
+  # which a plain strict=False load drops silently; loaders must remap it to
+  # this model's vis_patch_embed.proj.* (see block_probe._remap_pretrained_
+  # stem_keys). The earlier claim "the checkpoint has no vision stem" was
+  # wrong and led to frozen-probe runs on a random stem (~9% pca).
   architecture: vit_multi_small
   num_classes: 20
   fixed_cli: {model: vit_multi_small, use-conditional-ln: true, lora: true}

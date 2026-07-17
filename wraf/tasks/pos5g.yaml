@@ -20,9 +20,12 @@ data:
 
 model:
   # The only available checkpoint (wavesfm-v1p0.pth) is a vit_multi_small
-  # shared encoder (8 blocks, dim 256, IQ-pretrained, no vision stem) — same
-  # compatibility situation as rfs: the shared encoder loads, the vision
-  # patch-embed stem and 4->1 channel adapter start fresh.
+  # shared encoder (8 blocks, dim 256, jointly IQ+vision pretrained) — same
+  # situation as rfs. CORRECTION (2026-07-17): the checkpoint DOES carry a
+  # pretrained vision patch-embed stem under vis_patch_embed.0.proj.* and
+  # loaders must remap it to vis_patch_embed.proj.* (strict=False drops it
+  # silently otherwise). Only the 4->1 channel_adapter starts fresh
+  # (deterministic 'avg' init; pretraining was single-channel).
   architecture: vit_multi_small
   # Regression: the head predicts a continuous (x, y, z) UE position; there is
   # no class count. Targets in the h5 are normalized to [-1, 1] per axis.
