@@ -46,7 +46,9 @@ Relative paths resolve against the WRAF project root (the parent of the
 | `safe_to_modify` | list[str] | Model components the coding agent may edit. |
 | `do_not_touch` | list[str] | Model components the coding agent must never edit. |
 | `loss_site_hints` | list[str] | Optional regexes marking where the training loss is computed; used by the coding agent to locate its edit target. Empty means the built-in heuristics apply. |
-| `num_classes` | int | Number of output classes for classification tasks (used by standalone experiments such as the block probe). |
+| `num_classes` | int | Number of output classes for classification tasks (used by standalone experiments such as the block probe). Classification only; regression tasks use `output_dim`. |
+| `task_type` | str | `classification` (default) or `regression`. Standalone experiments branch on this to pick the head output dim, loss, and metric. |
+| `output_dim` | int | Continuous outputs per sample for regression tasks (e.g. `2` for an (x, y) position). Omit for classification tasks. |
 
 ## `metric`
 
@@ -54,8 +56,16 @@ Relative paths resolve against the WRAF project root (the parent of the
 |---|---|---|
 | `name` | str | Human-readable metric name. |
 | `stdout_key` | str | The `key=value` key the trainer prints for this metric; the results parser scans for it. |
-| `higher_is_better` | bool | Direction of improvement. |
+| `higher_is_better` | bool | Direction of improvement. `false` for error metrics such as localization error. |
 | `baseline_lp` | float | Linear-probe baseline (reference). |
 | `baseline_ft` | float | Full fine-tune baseline (reference). |
 | `baseline_lora` | float | LoRA fine-tune baseline — the value hypotheses must beat. |
-| `unit` | str or null | Metric unit, or `null` for unitless fractions. |
+| `unit` | str or null | Metric unit (e.g. `"m"`), or `null` for unitless fractions. |
+
+Baseline scale: when `unit` is `null` the metric is a fraction/percent metric —
+YAML baselines are written as fractions of 1 (e.g. `0.565`) and
+`task_loader._normalize_baseline` converts them to the trainer's 0-100 percent
+scale at load time, so every TaskSpec consumer sees e.g. `56.5`. When `unit`
+is set (physical units, e.g. meters), baselines are written directly on the
+trainer's reported scale and pass through unchanged — a `0.9` m baseline stays
+`0.9`.

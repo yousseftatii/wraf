@@ -1,0 +1,97 @@
+task_id: pos5g
+display_name: "5G NR Positioning"
+# CSI features are stored as 4-channel 224x224 image-like tensors and consumed
+# by the vision stem (WavesFM data.py registers this dataset as task "pos" with
+# modality="vision"; the 4 channels map to the pretrained single-channel
+# PatchEmbed through the model's 1x1 channel adapter).
+modality: vision
+
+data:
+  h5_path: _external/datasets/pos5g.h5
+  sample_key: features
+  label_key: label
+  # Pre-built by WavesFM's maintainer (Ahmed) — the file is final; no
+  # WRAF-side or vendored preprocessing step is needed or run.
+  preprocess_script: ""
+  preprocess_args: {}
+  preprocess_check: _external/datasets/pos5g.h5
+
+model:
+  # The only available checkpoint (wavesfm-v1p0.pth) is a vit_multi_small
+  # shared encoder (8 blocks, dim 256, IQ-pretrained, no vision stem) — same
+  # compatibility situation as rfs: the shared encoder loads, the vision
+  # patch-embed stem and 4->1 channel adapter start fresh.
+  architecture: vit_multi_small
+  # Regression: the head predicts a continuous (x, y, z) UE position; there is
+  # no class count. Targets in the h5 are normalized to [-1, 1] per axis.
+  task_type: regression
+  output_dim: 3
+  # The vendored trainer registers this dataset under --task pos; the runner
+  # always passes --task <task_id> first, and this fixed_cli entry appends
+  # --task pos after it, which wins under argparse's last-occurrence rule.
+  fixed_cli: {task: pos, model: vit_multi_small, use-conditional-ln: true,
+              lora: true}
+  tunable_defaults: {lora-rank: 32, lora-alpha: 32, epochs: 20,
+                     batch-size: 64}
+  safe_to_modify: [vis_patch_embed, channel_adapter, head, norm, loss_fn]
+  do_not_touch: [iq_segment_embed, iq_ant_embed, iq_time_pos_embed]
+
+metric:
+  name: "Mean Localization Error"
+  # WavesFM main_finetune.py tracks position tasks via best_key
+  # "mean_distance_error" (engine.evaluate_positioning) and prints
+  # "[done] ... | best mean_distance_error=X.XXXX".
+  stdout_key: mean_distance_error
+  # CRITICAL: this is an error in meters — LOWER is better, unlike the
+  # classification tasks. Baselines are values to get UNDER.
+  higher_is_better: false
+  # Physical-unit baselines (unit: m) are written on the trainer's reported
+  # scale and are NOT fraction-normalized by task_loader (that x100 conversion
+  # applies only to unitless fraction metrics).
+  baseline_lp: 3.169
+  baseline_ft: 1.235
+  baseline_lora: 1.445
+  unit: "m"
+
+search_space:
+  lora-rank: [8, 16, 32, 64, 128]
+  lora-alpha: [8, 16, 32, 64, 128]
+  lr: [1.0e-5, 3.0e-5, 1.0e-4, 3.0e-4, 1.0e-3]
+  batch-size: [32, 64, 128, 256]
+  epochs: [10, 20, 30, 50]
+  warmup-epochs: [1, 3, 5, 10]
+  weight-decay: [0.0, 0.01, 0.05]
+
+blacklisted_flags:
+  layer-decay: >-
+    Silently zeros effective LR under AdamW + warmup. Runs appear to
+    train but show pure initialization drift.
+
+orchestrator_context: |
+  Task: 5G NR Positioning — regression task predicting UE (x, y, z) position
+  from CSI features (4-channel 224x224 tensors, outdoor scene spanning
+  roughly 80m x 60m x 40m). Metric is Mean Localization Error in meters,
+  LOWER is better — do not treat this like a classification accuracy task.
+  A hypothesis that "improves" a run by increasing the metric value is WRONG
+  for this task. Regime: LoRA fine-tuning only. Valid hypothesis axes: LoRA
+  rank/alpha, learning rate schedule, regression head architecture, loss
+  function (e.g. MSE vs. smooth-L1 for localization). Label smoothing does
+  not apply to regression. Do not propose layer-decay.
+
+search_context: |
+  Domain: CSI-based indoor/outdoor positioning, deep learning regression
+  on wireless channel features. Venues: IEEE TWC, IEEE JSAC, ICASSP,
+  IEEE Access. Keywords: 5G NR positioning, CSI fingerprinting,
+  regression, localization error, wireless foundation model.
+
+coding_context: |
+  Modality: vision. Stem: vis_patch_embed (PatchEmbed 2D), 16x16 patches,
+  196 tokens, plus a 1x1 Conv2d channel_adapter mapping the 4 CSI channels
+  to the pretrained single-channel stem; shared 8-block/dim-256 encoder.
+  Pooling: CLS token (index 0). LoRA targets: attention q/v projections.
+  Regression output head: Linear(256, 3) producing normalized [-1, 1]
+  coordinates trained with MSELoss — no softmax/CLS-classification pattern;
+  the trainer denormalizes with the h5's coord_nominal_min/max to report
+  meters. Safe to modify: vis_patch_embed, channel_adapter, head, norm,
+  loss function. Never touch the IQ stem modules: iq_segment_embed,
+  iq_ant_embed, iq_time_pos_embed.

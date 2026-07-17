@@ -12,10 +12,16 @@ For each requested ``(block_idx, norm_before_head)`` pair the probe:
 2. loads the pretrained checkpoint,
 3. registers a forward hook on ``model.blocks[block_idx]`` (output B x L x D),
 4. pools — CLS token (index 0) for vision, mean over tokens for IQ,
-5. trains a freshly-initialized ``[LayerNorm ->] Linear(D, num_classes)`` head
-   on the frozen features for ``--epochs`` epochs,
-6. evaluates mean per-class recall (averaged per-class accuracy, NOT top-1)
-   on the held-out split,
+5. trains a freshly-initialized ``[LayerNorm ->] Linear`` head on the frozen
+   features for ``--epochs`` epochs — ``Linear(D, num_classes)`` with
+   cross-entropy for classification tasks, ``Linear(D, output_dim)`` with MSE
+   (mirroring the WavesFM trainer's ``nn.MSELoss`` for position tasks) for
+   ``task_type == "regression"``,
+6. evaluates on the held-out split — mean per-class recall on the trainer's
+   0-100 percent scale for classification; mean Euclidean localization error
+   in the coordinate unit (meters) for regression, denormalizing predictions
+   and targets exactly like ``engine.evaluate_positioning`` via the h5's
+   ``coord_nominal_min``/``coord_nominal_max`` attrs,
 7. appends one JSONL line to ``<output-dir>/block_probe_results.jsonl``
    (append-only, fsync — same discipline as the main ledger).
 
@@ -32,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import sys
 import time
 import traceback
@@ -83,12 +90,29 @@ def load_backbone(spec: TaskSpec, repo: Path, device: torch.device) -> nn.Module
     if factory is None:
         raise SystemExit(f"[probe] FATAL: architecture {arch!r} not found in models_vit")
 
+    if spec.model.task_type == "regression":
+        num_outputs = max(1, int(spec.model.output_dim or 0))
+    else:
+        num_outputs = max(1, int(spec.model.num_classes))
+
+    # The trainer builds the model with vis_in_chans_actual = the dataset's
+    # channel count, adding a 1x1 channel adapter when it differs from the
+    # pretrained stem's single channel. Mirror that here so multi-channel
+    # vision caches (e.g. CSI features) forward without a channel mismatch.
+    vis_in_chans_actual = None
+    if spec.modality == "vision" and spec.data.sample_key:
+        with h5py.File(spec.data.h5_abs(), "r") as h5:
+            sample_shape = h5[spec.data.sample_key].shape
+        if len(sample_shape) == 4:
+            vis_in_chans_actual = int(sample_shape[1])
+
     model = factory(
         modality=spec.modality,
-        num_outputs=max(1, int(spec.model.num_classes)),
+        num_outputs=num_outputs,
         global_pool="token",
         vis_img_size=int(fixed.get("vis-img-size", 224)),
         vis_patch=int(fixed.get("vis-patch", 16)),
+        vis_in_chans_actual=vis_in_chans_actual,
         iq_segment_len=int(fixed.get("iq-segment-len", 16)),
         iq_downsample=None,
         iq_target_len=256,
@@ -187,7 +211,10 @@ def extract_features(
                     x_np = h5[sample_key][sel]
                     y_np = h5[label_key][sel]
                 x = torch.as_tensor(x_np).float().to(device)
-                y = torch.as_tensor(y_np).long()
+                if spec.model.task_type == "regression":
+                    y = torch.as_tensor(y_np).float()
+                else:
+                    y = torch.as_tensor(y_np).long()
                 model(x)  # full forward; hooks capture every requested block
                 for b in block_indices:
                     feats[b].append(_pool(captured[b], spec.modality).cpu())
@@ -209,23 +236,32 @@ def train_and_eval_head(
     train_y: torch.Tensor,
     val_x: torch.Tensor,
     val_y: torch.Tensor,
-    num_classes: int,
+    spec: TaskSpec,
     norm_before_head: bool,
     epochs: int,
     lr: float,
     batch_size: int,
     seed: int,
     device: torch.device,
+    coord_range: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> float:
-    """Train a fresh [LayerNorm ->] Linear head on frozen features; return the metric."""
+    """Train a fresh [LayerNorm ->] Linear head on frozen features; return the metric.
+
+    Classification: cross-entropy on ``Linear(D, num_classes)``, metric = mean
+    per-class recall on the trainer's 0-100 percent scale. Regression: MSE on
+    ``Linear(D, output_dim)`` (the WavesFM trainer's loss for position tasks),
+    metric = mean localization error in the coordinate unit via ``coord_range``.
+    """
+    regression = spec.model.task_type == "regression"
     torch.manual_seed(seed)
     dim = train_x.shape[1]
+    out_dim = int(spec.model.output_dim or 0) if regression else int(spec.model.num_classes)
     layers: list[nn.Module] = [nn.LayerNorm(dim)] if norm_before_head else []
-    layers.append(nn.Linear(dim, num_classes))
+    layers.append(nn.Linear(dim, out_dim))
     head = nn.Sequential(*layers).to(device)
 
     optimizer = torch.optim.Adam(head.parameters(), lr=lr)
-    loss_fn = nn.CrossEntropyLoss()
+    loss_fn = nn.MSELoss() if regression else nn.CrossEntropyLoss()
     n = train_x.shape[0]
     gen = torch.Generator().manual_seed(seed)
 
@@ -249,8 +285,35 @@ def train_and_eval_head(
     with torch.no_grad():
         for start in range(0, val_x.shape[0], batch_size):
             xb = val_x[start : start + batch_size].to(device)
-            preds.append(head(xb).argmax(dim=1).cpu())
-    return mean_per_class_recall(torch.cat(preds), val_y, num_classes)
+            out = head(xb)
+            preds.append(out.cpu() if regression else out.argmax(dim=1).cpu())
+    if regression:
+        if coord_range is None:
+            raise RuntimeError("regression eval needs coord_range to report real-unit errors")
+        return mean_localization_error(torch.cat(preds), val_y, coord_range)
+    # The trainer reports pca on a 0-100 percent scale; emit the same scale so
+    # results compare directly against the TaskSpec baselines.
+    return 100.0 * mean_per_class_recall(torch.cat(preds), val_y, spec.model.num_classes)
+
+
+def mean_localization_error(
+    preds: torch.Tensor,
+    targets: torch.Tensor,
+    coord_range: tuple[torch.Tensor, torch.Tensor],
+) -> float:
+    """Mean Euclidean localization error in the coordinate unit (meters).
+
+    Mirrors WavesFM ``engine.evaluate_positioning``: predictions and targets
+    are normalized to [-1, 1] per axis; both are denormalized with the h5's
+    ``coord_nominal_min``/``coord_nominal_max`` before taking the distance.
+    """
+    coord_min, coord_max = coord_range
+
+    def _denorm(x: torch.Tensor) -> torch.Tensor:
+        return (x + 1) * 0.5 * (coord_max - coord_min) + coord_min
+
+    dist = torch.linalg.norm(_denorm(preds.float()) - _denorm(targets.float()), dim=-1)
+    return float(dist.mean().item())
 
 
 def mean_per_class_recall(preds: torch.Tensor, targets: torch.Tensor, num_classes: int) -> float:
@@ -328,12 +391,36 @@ def main() -> int:
     h5_path = spec.data.h5_abs()
     if not h5_path.is_file():
         raise SystemExit(f"[probe] FATAL: task dataset missing: {h5_path}")
-    if spec.model.num_classes <= 0:
+
+    coord_range: tuple[torch.Tensor, torch.Tensor] | None = None
+    if spec.model.task_type == "regression":
+        if not spec.model.output_dim or spec.model.output_dim <= 0:
+            raise SystemExit(
+                f"[probe] FATAL: regression task {spec.task_id!r} has no model.output_dim in its YAML"
+            )
+        # Denormalization bounds: the WavesFM trainer reads these h5 attrs to
+        # report localization errors in real units (see data._infer_task_info
+        # and engine.evaluate_positioning). Without them the probe could only
+        # report errors in normalized units, which would be misleading.
+        with h5py.File(h5_path, "r") as h5:
+            cmin = json.loads(str(h5.attrs.get("coord_nominal_min", "[]")))
+            cmax = json.loads(str(h5.attrs.get("coord_nominal_max", "[]")))
+        if not cmin or not cmax:
+            raise SystemExit(
+                f"[probe] FATAL: {h5_path} lacks coord_nominal_min/coord_nominal_max "
+                "attrs; cannot report localization error in real units"
+            )
+        coord_range = (
+            torch.tensor(cmin, dtype=torch.float32),
+            torch.tensor(cmax, dtype=torch.float32),
+        )
+    elif spec.model.num_classes <= 0:
         raise SystemExit(f"[probe] FATAL: task {spec.task_id!r} has no model.num_classes in its YAML")
 
     print(
         f"[probe] task={spec.task_id} arch={spec.model.architecture} "
-        f"modality={spec.modality} metric={spec.metric.stdout_key} device={device}"
+        f"modality={spec.modality} task_type={spec.model.task_type} "
+        f"metric={spec.metric.stdout_key} device={device}"
     )
     model = load_backbone(spec, repo, device)
     depth = len(model.blocks)
@@ -379,8 +466,9 @@ def main() -> int:
                 value = train_and_eval_head(
                     features[b][train_idx], labels[train_idx],
                     features[b][val_idx], labels[val_idx],
-                    spec.model.num_classes, norm_on,
+                    spec, norm_on,
                     args.epochs, args.lr, args.batch_size, args.seed, device,
+                    coord_range=coord_range,
                 )
             except Exception as exc:  # noqa: BLE001 - one failure must not kill the sweep
                 traceback.print_exc()

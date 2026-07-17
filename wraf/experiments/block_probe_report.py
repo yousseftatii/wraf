@@ -49,18 +49,33 @@ def _fmt_delta(value: float | None, baseline: float) -> str:
 
 
 def _findings(spec: TaskSpec, latest: dict[tuple[int, bool], dict]) -> str:
-    """Deterministic findings paragraph: winner, norm effect, intermediate vs final."""
+    """Deterministic findings paragraph: winner, norm effect, intermediate vs final.
+
+    Every ranking and comparison branches on ``metric.higher_is_better`` — for
+    a lower-is-better metric (e.g. localization error) the winner is the
+    MINIMUM and "beating" a value means coming in UNDER it.
+    """
     ok = {k: r for k, r in latest.items() if r.get("status") == "success"
           and isinstance(r.get("metric_value"), (int, float))}
     if not ok:
         return "No successful probe runs were recorded, so no findings can be stated."
 
-    (best_block, best_norm), best_row = max(ok.items(), key=lambda kv: kv[1]["metric_value"])
+    higher = spec.metric.higher_is_better
+    pick_best = max if higher else min
+
+    def improves(a: float, b: float) -> bool:
+        """True if value ``a`` beats value ``b`` in the metric's direction."""
+        return a > b if higher else a < b
+
+    (best_block, best_norm), best_row = pick_best(
+        ok.items(), key=lambda kv: kv[1]["metric_value"]
+    )
     best_value = float(best_row["metric_value"])
     lora = spec.metric.baseline_lora
+    direction_note = "higher is better" if higher else "lower is better"
     sentences = [
-        f"The best probe was block {best_block} with the pre-head LayerNorm "
-        f"{'enabled' if best_norm else 'disabled'}, reaching "
+        f"The best probe ({direction_note}) was block {best_block} with the "
+        f"pre-head LayerNorm {'enabled' if best_norm else 'disabled'}, reaching "
         f"{spec.metric.stdout_key} = {best_value:.4f} "
         f"({best_value - lora:+.4f} vs the LoRA fine-tuning baseline of {lora:.4f})."
     ]
@@ -73,21 +88,26 @@ def _findings(spec: TaskSpec, latest: dict[tuple[int, bool], dict]) -> str:
     ]
     if paired:
         mean_gain = sum(on - off for on, off in paired) / len(paired)
-        direction = "helped" if mean_gain > 0 else "hurt" if mean_gain < 0 else "made no difference"
+        if mean_gain == 0:
+            effect = "made no difference"
+        elif improves(mean_gain, 0.0):
+            effect = "helped"
+        else:
+            effect = "hurt"
         sentences.append(
             f"Averaged over the {len(paired)} block(s) probed with both settings, the "
-            f"LayerNorm before the head {direction} by {mean_gain:+.4f} on average."
+            f"LayerNorm before the head {effect} by {mean_gain:+.4f} on average."
         )
 
     # Intermediate vs the deepest probed block.
     deepest = max(blk for blk, _ in ok)
     final_vals = [float(r["metric_value"]) for (blk, _), r in ok.items() if blk == deepest]
-    final_best = max(final_vals)
+    final_best = pick_best(final_vals)
     inter = {k: r for k, r in ok.items() if k[0] < deepest}
     if inter:
-        (ib, _inorm), irow = max(inter.items(), key=lambda kv: kv[1]["metric_value"])
+        (ib, _inorm), irow = pick_best(inter.items(), key=lambda kv: kv[1]["metric_value"])
         ival = float(irow["metric_value"])
-        if ival > final_best:
+        if improves(ival, final_best):
             sentences.append(
                 f"An intermediate block beat the deepest probed block: block {ib} "
                 f"({ival:.4f}) vs block {deepest} ({final_best:.4f})."
@@ -103,15 +123,17 @@ def _findings(spec: TaskSpec, latest: dict[tuple[int, bool], dict]) -> str:
 
 def _render_markdown(spec: TaskSpec, latest: dict[tuple[int, bool], dict]) -> str:
     m = spec.metric
+    scale = f"unit: {m.unit}" if m.unit else "0-100 percent scale"
     lines = [
         f"# Block Probe Report — {spec.display_name}",
         "",
         f"- **Task:** `{spec.task_id}`",
         f"- **Model:** `{spec.model.architecture}` (modality: {spec.modality})",
         f"- **Metric:** {m.name} (`{m.stdout_key}`, "
-        f"{'higher' if m.higher_is_better else 'lower'} is better, fraction scale)",
+        f"{'higher' if m.higher_is_better else 'lower'} is better, {scale})",
         f"- **Baselines (from the task YAML):** LP = {m.baseline_lp:.4f}, "
-        f"FT = {m.baseline_ft:.4f}, LoRA = {m.baseline_lora:.4f}",
+        f"FT = {m.baseline_ft:.4f}, LoRA = {m.baseline_lora:.4f}"
+        + ("" if m.higher_is_better else " — probe values must come in UNDER a baseline to beat it"),
         "",
         "## Results",
         "",
@@ -169,12 +191,15 @@ def _render_chart(spec: TaskSpec, latest: dict[tuple[int, bool], dict], out_png:
             ax.plot([p[0] for p in points], [p[1] for p in points], style, label=label)
 
     m = spec.metric
+    goal = "" if m.higher_is_better else ", beat by going under"
     ax.axhline(m.baseline_lp, linestyle=":", color="gray",
-               label=f"LP baseline ({m.baseline_lp:.3f})")
+               label=f"LP baseline ({m.baseline_lp:.3f}{goal})")
     ax.axhline(m.baseline_lora, linestyle="--", color="black",
-               label=f"LoRA baseline ({m.baseline_lora:.3f})")
+               label=f"LoRA baseline ({m.baseline_lora:.3f}{goal})")
     ax.set_xlabel("Transformer block index")
-    ax.set_ylabel(f"{m.name} ({m.stdout_key})")
+    unit = f", {m.unit}" if m.unit else ""
+    direction = "higher is better" if m.higher_is_better else "lower is better"
+    ax.set_ylabel(f"{m.name} ({m.stdout_key}{unit}) — {direction}")
     ax.set_title(f"Block probe — {spec.display_name}")
     ax.legend()
     ax.grid(True, alpha=0.3)
