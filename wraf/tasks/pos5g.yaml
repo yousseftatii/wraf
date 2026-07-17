@@ -1,4 +1,6 @@
 task_id: pos5g
+# The vendored trainer registers this dataset under --task pos.
+trainer_task: pos
 display_name: "5G NR Positioning"
 # CSI features are stored as 4-channel 224x224 image-like tensors and consumed
 # by the vision stem (WavesFM data.py registers this dataset as task "pos" with
@@ -26,11 +28,7 @@ model:
   # no class count. Targets in the h5 are normalized to [-1, 1] per axis.
   task_type: regression
   output_dim: 3
-  # The vendored trainer registers this dataset under --task pos; the runner
-  # always passes --task <task_id> first, and this fixed_cli entry appends
-  # --task pos after it, which wins under argparse's last-occurrence rule.
-  fixed_cli: {task: pos, model: vit_multi_small, use-conditional-ln: true,
-              lora: true}
+  fixed_cli: {model: vit_multi_small, use-conditional-ln: true, lora: true}
   tunable_defaults: {lora-rank: 32, lora-alpha: 32, epochs: 20,
                      batch-size: 64}
   safe_to_modify: [vis_patch_embed, channel_adapter, head, norm, loss_fn]

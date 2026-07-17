@@ -230,7 +230,7 @@ class ExperimentRunner:
             base[0] = sys.executable
 
         fixed = [
-            "--task", spec.task_id,
+            "--task", spec.trainer_task or spec.task_id,
             "--train-data", str(spec.data.h5_abs()),
             "--val-split", env_str("WRAF_VAL_SPLIT", "0.2"),
             "--output-dir", str(run_dir),

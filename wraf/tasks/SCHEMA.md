@@ -10,6 +10,7 @@ assumptions — everything task-specific lives here.
 | Field | Type | Description |
 |---|---|---|
 | `task_id` | str | Unique short id used with `--task`. Should match the filename or be resolvable from it. |
+| `trainer_task` | str | The `--task` value passed to the vendored trainer, when it differs from WRAF's own `task_id` (e.g. WRAF calls it `pos5g` for clarity, but the trainer's registry name is `pos`). Omit to pass `task_id` as-is. |
 | `display_name` | str | Human-readable task name shown in banners/reports. |
 | `modality` | str | Input modality of the model stem, e.g. `iq` or `vision`. |
 | `data` | mapping | Dataset preprocessing spec (see **data**). |

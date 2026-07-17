@@ -119,6 +119,10 @@ class TaskSpec:
     orchestrator_context: str
     search_context: str
     coding_context: str
+    # The --task value passed to the vendored trainer when its registry name
+    # differs from WRAF's task_id (e.g. WRAF's "pos5g" is the trainer's "pos").
+    # None means the task_id is used as-is.
+    trainer_task: str | None = None
 
     def beats_baseline(self, value: float) -> bool:
         """True if ``value`` improves on the LoRA baseline in the metric's direction."""
@@ -210,6 +214,8 @@ def _build_spec(payload: dict) -> TaskSpec:
         orchestrator_context=str(payload.get("orchestrator_context", "")),
         search_context=str(payload.get("search_context", "")),
         coding_context=str(payload.get("coding_context", "")),
+        trainer_task=(str(payload["trainer_task"])
+                      if payload.get("trainer_task") else None),
     )
 
 
