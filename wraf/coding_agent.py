@@ -46,6 +46,11 @@ class CodingResult:
     diff: str = ""
     success: bool = False
     error: str | None = None
+    # CLI flags this edit actually introduced on the branch (flag name without
+    # dashes -> argparse help text). Populated by scanning the applied diff; the
+    # orchestrator hands these to the runner so the new behavior reaches the
+    # training command instead of sitting dead behind an off-by-default gate.
+    new_flags: dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +116,11 @@ def apply_hypothesis(
             # Validation gate BEFORE commit: syntax + 1-batch dry-run.
             ok, val_error = _validate(repo, applied.changed, task_spec, new_flag)
             if ok:
+                # Capture flags this diff introduced BEFORE commit (deterministic
+                # scan, no LLM) so the runner can actually enable the new behavior.
+                new_flags = _extract_new_flags(diff_text, applied.changed)
+                if new_flags:
+                    print(f"[code] new CLI flags implemented: {', '.join('--' + f for f in new_flags)}")
                 files = sorted(applied.changed)
                 commit_hash, commit_err = _commit(repo, files, hypothesis_text)
                 if commit_hash is None:
@@ -124,6 +134,7 @@ def apply_hypothesis(
                     diff=final_diff,
                     success=True,
                     error=None,
+                    new_flags=new_flags,
                 )
             last_error = val_error
             print(f"[code] validation failed: {(val_error or '')[:400]}")
@@ -258,6 +269,40 @@ def _flag_already_present(targets: list[_Target], new_flag: str | None) -> bool:
     needle = new_flag
     alt = new_flag.lstrip("-").replace("-", "_")
     return any(needle in t.content or alt in t.content for t in targets)
+
+
+# Matches an argparse flag registration: add_argument("--some-flag", ...).
+_ADD_ARG_RE = re.compile(r"""add_argument\(\s*["'](--[A-Za-z0-9][A-Za-z0-9_-]*)["']""")
+_ARG_HELP_RE = re.compile(r"""help\s*=\s*["'](.*?)["']""")
+
+
+def _extract_new_flags(diff_text: str, originals: dict[str, str]) -> dict[str, str]:
+    """Scan an applied unified diff for newly-added CLI flags (deterministic).
+
+    Only ``+`` (added) lines are considered, and a flag is kept only when its
+    quoted form does not already appear in the original file content — so a
+    context or moved line is never mistaken for a brand-new flag. Returns
+    ``{flag_name_without_dashes: help_text}``; ``help_text`` is the argparse
+    help string when parseable on the same line, else ``""``.
+    """
+    combined_original = "\n".join(originals.values())
+    found: dict[str, str] = {}
+    for raw in (diff_text or "").splitlines():
+        if not raw.startswith("+") or raw.startswith("+++"):
+            continue
+        line = raw[1:]
+        match = _ADD_ARG_RE.search(line)
+        if match is None:
+            continue
+        flag = match.group(1)
+        if f'"{flag}"' in combined_original or f"'{flag}'" in combined_original:
+            continue  # already registered in the original — not new
+        name = flag.lstrip("-")
+        if not name or name in found:
+            continue
+        help_match = _ARG_HELP_RE.search(line)
+        found[name] = help_match.group(1) if help_match else ""
+    return found
 
 
 # ---------------------------------------------------------------------------

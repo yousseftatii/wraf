@@ -23,6 +23,13 @@ from .web_ui import UIState
 from .utils import env_str
 
 _MAX_REJECTION_RETRIES = 2
+# Fail-loud guard for unattended runs: after this many CONSECUTIVE cycles whose
+# hypothesis generation died on LLMBackendError (rate limit / auth / outage),
+# stop cleanly instead of hammering a dead API all night.
+_MAX_CONSECUTIVE_LLM_FAILURES = 3
+# Pause between LLM-failure cycles so a transient rate limit can clear without
+# burning all _MAX_CONSECUTIVE_LLM_FAILURES strikes within seconds.
+_LLM_FAILURE_BACKOFF_SECONDS = 60.0
 
 
 @dataclass
@@ -89,6 +96,10 @@ class Orchestrator:
         # comparison uses. Wall-clock elapsed is tracked separately.
         self._training_gpu_seconds = 0.0
         self._baseline: float | None = None
+        # Consecutive cycles whose proposal phase died on LLMBackendError, and
+        # whether the most recent failed proposal was such a backend death.
+        self._llm_failure_streak = 0
+        self._proposal_llm_failure = False
         self._meta_interval = self._read_meta_interval()
         self._chat_runs = 0
         self._chat_history: list[dict] = []
@@ -157,7 +168,21 @@ class Orchestrator:
             self.ui.reset_pipeline()
             try:
                 proceeded = self._run_cycle(cycle)
-                if not proceeded:
+                if proceeded:
+                    self._llm_failure_streak = 0
+                elif self._proposal_llm_failure:
+                    self._llm_failure_streak += 1
+                    print(
+                        f"[orch] cycle {cycle}: hypothesis generation died on LLM backend "
+                        f"errors ({self._llm_failure_streak}/{_MAX_CONSECUTIVE_LLM_FAILURES} "
+                        "consecutive cycles)"
+                    )
+                    if self._llm_failure_streak >= _MAX_CONSECUTIVE_LLM_FAILURES:
+                        print("[orch] stopping: 3 consecutive LLM backend failures, likely rate limited")
+                        break
+                    print(f"[orch] backing off {_LLM_FAILURE_BACKOFF_SECONDS:.0f}s before retrying")
+                    time.sleep(_LLM_FAILURE_BACKOFF_SECONDS)
+                else:
                     print("[orch] batch exhausted without approval; pausing loop")
                     break
             except Exception:  # noqa: BLE001 - loop must survive any cycle failure
@@ -309,6 +334,7 @@ class Orchestrator:
         meta_insights: list | None = None,
     ) -> Hypothesis | None:
         assert self.repo_profile is not None
+        self._proposal_llm_failure = False
         for attempt in range(_MAX_REJECTION_RETRIES + 1):
             self.ui.mark_stage("Search", "running")
             try:
@@ -320,9 +346,15 @@ class Orchestrator:
                     task_spec=self.task_spec,
                     meta_insights=meta_insights,
                 )
+            except LLMBackendError as exc:
+                # Must precede the RuntimeError handler (it is a subclass).
+                print(f"[orch] LLM backend failure (attempt {attempt + 1}): {exc}")
+                self._proposal_llm_failure = True
+                continue
             except RuntimeError as exc:
                 print(f"[orch] no hypothesis generated (attempt {attempt + 1}): {exc}")
                 continue
+            self._proposal_llm_failure = False
             self.ui.present([hypothesis])
             self.ui.mark_stage("Reasoning", "done")
             self.ui.mark_stage("Search", "done")
@@ -362,7 +394,12 @@ class Orchestrator:
         kind = classify_change_kind(hypothesis)
         new_flag = self._derive_new_flag(hypothesis)
         if (kind == "code" or new_flag is not None) and not hypothesis.proposed_changes:
-            return self._run_coding_agent(branch, hypothesis, new_flag)
+            ok, error = self._run_coding_agent(branch, hypothesis, new_flag)
+            if not ok:
+                # Every attempted code change leaves a ledger trace, success or
+                # not — a failed apply was previously invisible in the ledger.
+                self._record_code_failure(hypothesis, error)
+            return ok
         try:
             self.branches.apply_changes(branch, hypothesis.proposed_changes, hypothesis)
         except BranchManagerError as exc:
@@ -392,8 +429,14 @@ class Orchestrator:
 
     def _run_coding_agent(
         self, branch: str, hypothesis: Hypothesis, new_flag: str | None = None
-    ) -> bool:
-        """Generate, validate, and commit a real source edit for a code hypothesis."""
+    ) -> tuple[bool, str | None]:
+        """Generate, validate, and commit a real source edit for a code hypothesis.
+
+        Returns ``(ok, error)``: on success the flags the edit introduced are
+        stashed on ``hypothesis.coding_agent_flags`` so the runner can enable the
+        new behavior on the training command; on failure ``error`` carries the
+        coding agent's reason for the ledger.
+        """
         self.ui.mark_stage("CodingAgent", "running")
         if new_flag:
             print(f"[orch] hypothesis requires a new CLI flag: {new_flag}")
@@ -407,23 +450,30 @@ class Orchestrator:
                 task_spec=self.task_spec,
                 new_flag=new_flag,
             )
-        except Exception:  # noqa: BLE001 - coding agent must never abort the loop
+        except Exception as exc:  # noqa: BLE001 - coding agent must never abort the loop
             print("[orch] coding agent raised:")
             traceback.print_exc()
             self.ui.mark_stage("CodingAgent", "error")
-            return False
+            return False, f"coding agent raised: {exc}"
         if not result.success:
             print(f"[orch] coding agent failed: {result.error}")
             self.ui.mark_stage("CodingAgent", "error", result.error or "coding agent failed")
             self.ui.mark_stage("Validation", "error", result.error or "validation failed")
-            return False
+            return False, result.error or "coding agent failed"
+        # The wire: carry the implemented flags to _build_task_command so a code
+        # change actually appears on the launched command line this cycle.
+        hypothesis.coding_agent_flags = dict(result.new_flags)
         self.ui.mark_stage("CodingAgent", "done")
         self.ui.mark_stage("Validation", "done")
+        flags_note = (
+            f"; flags: {', '.join('--' + f for f in result.new_flags)}"
+            if result.new_flags else ""
+        )
         print(
             f"[orch] coding agent committed {result.commit_hash[:10]} "
-            f"({len(result.files_changed)} files)"
+            f"({len(result.files_changed)} files){flags_note}"
         )
-        return True
+        return True, None
 
     # ------------------ baseline ------------------
     def _establish_baseline_if_needed(self) -> None:
@@ -581,6 +631,35 @@ class Orchestrator:
             self.branches.delete_branch(branch)
         except BranchManagerError as exc:
             print(f"[orch] could not delete branch {branch}: {exc}")
+
+    def _record_code_failure(self, hypothesis: Hypothesis, error: str | None) -> None:
+        """Append a ledger record for a code change that could not be applied.
+
+        Previously a failed coding-agent apply produced ZERO ledger entry — the
+        attempt was invisible except in logs. Now every attempted code change is
+        traceable regardless of outcome. The cycle still proceeds to the next
+        hypothesis (the caller returns False, _execute_approved cleans up and
+        returns, _run_cycle returns True), so this never crashes the loop.
+        """
+        if self.memory is None:
+            return
+        record = ExperimentRecord(
+            record_id=str(uuid.uuid4()),
+            hypothesis_id=hypothesis.id,
+            hypothesis_title=hypothesis.title,
+            branch="",
+            timestamp_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            status="failed",
+            metrics={},
+            primary_value=None,
+            beat_baseline=False,
+            scientific_verdict=f"Code change could not be applied: {error or 'unknown error'}",
+            duration_seconds=0.0,
+            hyperparameters={},
+            task=self.task_spec.task_id if self.task_spec is not None else "",
+            source=getattr(hypothesis, "source", "autopilot") or "autopilot",
+        )
+        self.memory.append(record)
 
     def _record_failure(self, cycle: int) -> None:
         if self.memory is None:

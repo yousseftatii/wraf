@@ -68,6 +68,12 @@ class Hypothesis:
     # classifier decides deterministically. Chat requests set this so a human-asked
     # architecture/loss change reaches the coding agent regardless of keyword match.
     change_kind: str = ""
+    # Flags the coding agent actually implemented on this hypothesis's branch
+    # THIS cycle (flag name without dashes -> short description). Populated by the
+    # orchestrator after a successful code edit; consumed by ExperimentRunner to
+    # enable the new behavior on the training command. Runtime-only (not persisted
+    # meaningfully) — the wire that makes a code change reach the trainer.
+    coding_agent_flags: dict = field(default_factory=dict)
 
     def slug(self) -> str:
         return slugify(self.title)
@@ -100,6 +106,7 @@ class Hypothesis:
             hyperparameters=dict(payload.get("hyperparameters", {}) or {}),
             source=str(payload.get("source", "autopilot") or "autopilot"),
             change_kind=str(payload.get("change_kind", "") or ""),
+            coding_agent_flags=dict(payload.get("coding_agent_flags", {}) or {}),
         )
 
 
@@ -115,19 +122,27 @@ _CODE_CHANGE_KEYWORDS = (
 def classify_change_kind(hypothesis: "Hypothesis") -> str:
     """Classify a hypothesis as a ``"code"`` or ``"hyperparameter"`` change.
 
-    Deterministic and LLM-free (Part B4): a code change either ships explicit
-    file edits or describes a loss/architecture edit in its text. (Whether a
-    proposed hyperparameter needs a NEW CLI flag is decided against the repo's
-    real argparse surface by the orchestrator, not here.)
+    PRIMARY signal is the hypothesis's own explicit ``change_kind`` — the
+    synthesis LLM now states its intent structurally (``_task_synthesis_prompt``
+    requires the field), and chat mode sets it directly. When present it is
+    trusted verbatim and nothing else is consulted.
 
-    An explicit ``change_kind`` on the hypothesis (set by chat mode) wins, so a
-    human-asked architecture change is routed to the coding agent even when no
-    keyword matches.
+    The keyword scan below is a LAST-RESORT SAFETY NET only, reached solely when
+    ``change_kind`` is empty (malformed / legacy LLM output). It is deliberately
+    demoted from its former role as the primary classifier — keyword sniffing is
+    what previously misrouted genuine loss/head changes and false-positived pure
+    hyperparameter ablations (e.g. a title containing "regularization").
+
+    (Whether a proposed hyperparameter needs a NEW CLI flag is decided against
+    the repo's real argparse surface by the orchestrator, not here.)
     """
+    # 1. Trust the LLM's / chat's explicit structured intent — skip everything else.
     if hypothesis.change_kind in ("code", "hyperparameter"):
         return hypothesis.change_kind
+    # 2. Explicit file edits are unambiguously a code change.
     if hypothesis.proposed_changes:
         return "code"
+    # 3. Safety net: keyword scan, only when no structured signal exists at all.
     text = f"{hypothesis.title} {hypothesis.scientific_rationale}".lower()
     if any(kw in text for kw in _CODE_CHANGE_KEYWORDS):
         return "code"
@@ -294,8 +309,11 @@ class HypothesisEngine:
         try:
             parsed = extract_json_block(self.llm.generate(system, user))
         except LLMBackendError as exc:
-            print(f"[hypo] synthesis failed (LLM offline?): {exc}")
-            return []
+            # Propagate instead of returning []: the orchestrator must be able
+            # to tell a dead LLM backend (stop the unattended loop) apart from
+            # a parseable-but-empty generation (retry within the cycle).
+            print(f"[hypo] synthesis failed (LLM backend error): {exc}")
+            raise
         if isinstance(parsed, dict) and isinstance(parsed.get("hypotheses"), list):
             return [h for h in parsed["hypotheses"] if isinstance(h, dict)]
         if isinstance(parsed, list):
@@ -405,9 +423,17 @@ class HypothesisEngine:
             '"literature_anchors": [str], "predicted_metric": str, '
             '"predicted_direction": "increase"|"decrease", "predicted_magnitude": str, '
             '"null_hypothesis": str, "estimated_risk": "low"|"medium"|"high", '
+            '"change_kind": "code"|"hyperparameter", '
             '"predicted_impact": float, "feasibility": float, "expected_gain": float, '
             '"hyperparameters": {<flag from the search space>: <value>}'
             "}]}\n"
+            "change_kind is REQUIRED on every hypothesis and decides routing: "
+            "'code' = the change needs a NEW mechanism NOT expressible via the listed "
+            "search-space flags (a new loss like focal/LDAM, a new head like cosine/ArcFace, "
+            "a new architecture component) — a coding agent implements it from your title + "
+            "rationale, so describe the mechanism precisely there. 'hyperparameter' = the change "
+            "uses ONLY flags already in the search space above. A code hypothesis may still list "
+            "hyperparameters for its base config (e.g. lora-rank), but it MUST set change_kind='code'.\n"
             "expected_gain is YOUR self-rated confidence from 0.0 to 1.0 that this configuration "
             "beats the baseline by the predicted magnitude.\n"
             "Only include hyperparameter keys you intend to change; omit the rest. "
@@ -460,9 +486,21 @@ class HypothesisEngine:
                     item.get("expected_gain", item.get("predicted_impact", 0.5))
                 ),
                 hyperparameters=hyperparameters,
+                change_kind=self._sanitize_change_kind(item.get("change_kind")),
             )
             hypotheses.append(hypothesis)
         return hypotheses
+
+    @staticmethod
+    def _sanitize_change_kind(raw) -> str:
+        """Trust only the two valid structured values; anything else is empty.
+
+        An empty result makes ``classify_change_kind`` fall back to its keyword
+        safety net, so a malformed LLM field degrades gracefully instead of
+        forcing a wrong route.
+        """
+        value = str(raw or "").strip().lower()
+        return value if value in ("code", "hyperparameter") else ""
 
     def _build_changes(self, raw_changes: list, repo_profile: RepoProfile) -> list[ProposedChange]:
         changes: list[ProposedChange] = []

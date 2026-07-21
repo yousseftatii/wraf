@@ -256,6 +256,15 @@ class ExperimentRunner:
         # The blacklist is enforced in code, not just prompted.
         blacklisted = {_norm_flag(k) for k in spec.blacklisted_flags}
 
+        # Flags the coding agent implemented on THIS branch this cycle. They are
+        # legitimate by construction (just committed here), so they bypass the
+        # static tunable whitelist below — otherwise a freshly-implemented code
+        # change would be silently dropped and never reach the trainer.
+        coding_flags = {
+            _norm_flag(k): (v if isinstance(v, str) else "")
+            for k, v in (getattr(hypothesis, "coding_agent_flags", None) or {}).items()
+        }
+
         # Task-defined tunable defaults; hypothesis hyperparameters overlay these.
         tunables: dict[str, object] = {
             _norm_flag(k): v for k, v in spec.model.tunable_defaults.items()
@@ -269,7 +278,7 @@ class ExperimentRunner:
             if key in fixed_flags:
                 print(f"[run] ignoring fixed flag proposed as hyperparameter: --{key}")
                 continue
-            if key not in tunable_flags:
+            if key not in tunable_flags and key not in coding_flags:
                 print(f"[run] ignoring unknown hyperparameter: --{key}")
                 continue
             tunables[key] = value
@@ -280,6 +289,30 @@ class ExperimentRunner:
                 print(f"[run] WARNING: dropping blacklisted flag from tunables: --{key}")
                 continue
             flags += self._render_flag(key, value)
+
+        # Enable any coding-agent flag the hypothesis did NOT already assign a
+        # value to. The coding agent's convention is "default off, gate the flag",
+        # so a bare flag turns on a store_true gate (e.g. --focal-loss, with its
+        # own parameter defaults). A value-gated flag needs the hypothesis to
+        # supply the value (handled in the tunables loop above); passed bare it
+        # would fail loudly rather than silently no-op — a visible failure, not a
+        # duplicate result.
+        for key, desc in coding_flags.items():
+            if key in blacklisted:
+                print(f"[run] WARNING: coding-agent flag --{key} is blacklisted; not enabling")
+                continue
+            if key in tunables:
+                print(
+                    f"[run] enabling coding-agent flag --{key}={tunables[key]} "
+                    "(implemented this run, not in search space)"
+                )
+                continue
+            flags += [f"--{key}"]
+            hint = f" — {desc}" if desc else ""
+            print(
+                f"[run] enabling coding-agent flag --{key} "
+                f"(implemented this run, not in search space){hint}"
+            )
 
         extra = shlex.split(env_optional("WRAF_EXTRA_TRAIN_ARGS") or "")
         return base + flags + extra
