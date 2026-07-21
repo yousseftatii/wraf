@@ -1,0 +1,6 @@
+# Env files must stay LF on every platform: CRLF values poison docker
+# --env-file parsing and any shell-side extraction (a trailing \r makes HTTP
+# auth headers illegal). python-dotenv tolerates CRLF, but nothing else does.
+.env text eol=lf
+.env.* text eol=lf
+.gitattributes text eol=lf

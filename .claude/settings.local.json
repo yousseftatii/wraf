@@ -1,9 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Bash(docker run *)",
-      "Bash(git add *)",
-      "Bash(git -c 'user.name=Youssef Tati' -c user.email=yousseftati19@gmail.com commit -q -m 'TaskSpec is authoritative for data, metric, baseline *)"
-    ]
-  }
-}

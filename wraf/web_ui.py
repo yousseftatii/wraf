@@ -66,6 +66,14 @@ class UIState:
     hypotheses: dict[str, Hypothesis] = field(default_factory=dict)
     order: list[str] = field(default_factory=list)
     decisions: dict[str, _Decision] = field(default_factory=dict)
+    # Parallel approval structure for auto-config proposals (wraf.auto_config's
+    # InferredConfig objects). Deliberately NOT merged into hypotheses/order/
+    # decisions — different object type — but mirrors that trio exactly so
+    # present_config()/wait_for_config_resolution()/decide_config() behave
+    # identically in shape to present()/wait_for_batch_resolution()/decide().
+    pending_configs: dict[str, object] = field(default_factory=dict)
+    config_order: list[str] = field(default_factory=list)
+    config_decisions: dict[str, _Decision] = field(default_factory=dict)
     history_rows: list[dict] = field(default_factory=list)
     best_run: dict | None = None
     report_path: Path | None = None
@@ -89,6 +97,7 @@ class UIState:
     _chat_queue: "queue.Queue[str]" = field(default_factory=queue.Queue)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _decision_event: threading.Event = field(default_factory=threading.Event)
+    _config_event: threading.Event = field(default_factory=threading.Event)
     _mode_event: threading.Event = field(default_factory=threading.Event)
     _stop_loop: threading.Event = field(default_factory=threading.Event)
 
@@ -141,6 +150,63 @@ class UIState:
                 for hid, d in self.decisions.items()
                 if d.status == "rejected" and d.note
             }
+
+    # ------------------ auto-config approval (parallel to hypotheses) ------------------
+    def present_config(self, config) -> None:
+        """Present one InferredConfig for approval (mirrors present())."""
+        with self._lock:
+            self.pending_configs = {config.config_id: config}
+            self.config_order = [config.config_id]
+            self.config_decisions = {config.config_id: _Decision()}
+            self.status = _STATUS_AWAITING
+            self._config_event.clear()
+        print(f"[ui] presenting inferred config '{config.task_id}' for approval")
+
+    def wait_for_config_resolution(self):
+        """Block until the presented config is approved or rejected.
+
+        Returns the approved InferredConfig, or None if it was rejected. Also
+        returns None immediately when a stop has been requested, exactly like
+        wait_for_batch_resolution().
+        """
+        while True:
+            # Poll with a short timeout so a stop request interrupts the wait.
+            self._config_event.wait(timeout=0.5)
+            if self._stop_loop.is_set():
+                return None
+            with self._lock:
+                self._config_event.clear()
+                for cid in self.config_order:
+                    if self.config_decisions[cid].status == "approved":
+                        return self.pending_configs[cid]
+                if self.config_order and all(
+                    self.config_decisions[c].status == "rejected" for c in self.config_order
+                ):
+                    return None
+
+    def decide_config(self, config_id: str, approved: bool, note: str = "") -> bool:
+        """Record a config decision (mirrors decide()).
+
+        Unlike decide(), the first decision wins: a timeout auto-reject firing
+        after a human already approved must not overwrite that approval.
+        """
+        with self._lock:
+            if config_id not in self.config_decisions:
+                return False
+            if self.config_decisions[config_id].status != "pending":
+                return False
+            self.config_decisions[config_id] = _Decision(
+                status="approved" if approved else "rejected", note=note
+            )
+            self._config_event.set()
+        verdict = "approved" if approved else "rejected"
+        print(f"[ui] config {config_id} {verdict}")
+        return True
+
+    def config_rejection_note(self, config_id: str) -> str:
+        with self._lock:
+            decision = self.config_decisions.get(config_id)
+            return decision.note if decision else ""
 
     def set_status(self, status: str) -> None:
         with self._lock:
@@ -277,6 +343,9 @@ class UIState:
                 "order": list(self.order),
                 "hypotheses": dict(self.hypotheses),
                 "decisions": {k: v.status for k, v in self.decisions.items()},
+                "config_order": list(self.config_order),
+                "pending_configs": dict(self.pending_configs),
+                "config_decisions": {k: v.status for k, v in self.config_decisions.items()},
                 "history_rows": list(self.history_rows),
                 "best_run": self.best_run,
                 "cycle": self.cycle,
@@ -545,6 +614,67 @@ def _hypothesis_card(hid: str, hypo: Hypothesis, decision: str) -> str:
     )
 
 
+def _config_field_card(field_name: str, value: str, note: str) -> str:
+    """One card per inferred field: name, value, and its confidence justification.
+
+    Structurally modeled on _hypothesis_card; reuses .hcard/.just/.badge — no
+    new styling (explicitly not a UI redesign).
+    """
+    long_value = "\n" in value or len(value) > 88
+    rendered = (
+        f"<pre>{html.escape(value)}</pre>" if long_value
+        else f"<code>{html.escape(value)}</code>"
+    )
+    return (
+        "<div class='hcard'>"
+        f"<h3>{html.escape(field_name)}</h3>"
+        f"<div>{rendered}</div>"
+        f"<div class='just'>{html.escape(note)}</div>"
+        "</div>"
+    )
+
+
+def _config_section(snap: dict) -> str:
+    """'Inferred Task Config' dashboard section: field cards + approve/reject.
+
+    Approve/Reject act on the whole config (that is what
+    wait_for_config_resolution resolves), with the same button forms as
+    hypothesis approval.
+    """
+    parts: list[str] = []
+    for cid in snap.get("config_order", []):
+        config = snap.get("pending_configs", {}).get(cid)
+        if config is None:
+            continue
+        decision = snap.get("config_decisions", {}).get(cid, "pending")
+        cards = "".join(
+            _config_field_card(name, value, config.note_for(name))
+            for name, value in config.flat_fields()
+        )
+        if decision == "pending":
+            actions = (
+                f"<form method='post' action='/config/{html.escape(cid)}/approve' "
+                "style='display:inline'>"
+                "<button class='btn approve' type='submit'>Approve &amp; write YAML</button></form>"
+                f"<form method='post' action='/config/{html.escape(cid)}/reject' "
+                "style='display:inline'>"
+                "<input type='text' name='note' placeholder='Optional rejection note' "
+                "style='max-width:240px;display:inline-block;width:auto'>"
+                "<button class='btn reject' type='submit'>Reject</button></form>"
+            )
+        else:
+            actions = f"<span class='badge'>{html.escape(decision)}</span>"
+        parts.append(
+            "<div class='card'><h2>Inferred Task Config — Awaiting Approval</h2>"
+            f"<p class='muted'>task_id <code>{html.escape(config.task_id)}</code> "
+            f"&middot; dataset <code>{html.escape(config.dataset_path)}</code> "
+            f"&middot; “{html.escape(config.source_description)}”</p>"
+            "<div class='hgrid'>" + cards + "</div>"
+            f"<div class='hactions'>{actions}</div></div>"
+        )
+    return "".join(parts)
+
+
 def _chat_message_html(msg: dict) -> str:
     role = str(msg.get("role", "system"))
     if role not in ("user", "agent", "system"):
@@ -690,6 +820,10 @@ def _dashboard_html(state: UIState) -> str:
             "<div class='card'><h2>Awaiting Approval</h2>"
             "<div class='hgrid'>" + "".join(cards) + "</div></div>"
         )
+
+    # Auto-config proposals (parallel approval flow; see wraf.auto_config).
+    if snap.get("config_order"):
+        content_parts.append(_config_section(snap))
 
     history = snap["history_rows"]
     table = [
@@ -1301,6 +1435,40 @@ def create_app(state: UIState, task_spec=None) -> FastAPI:
     def reject(hypothesis_id: str, note: str = Form("")) -> RedirectResponse:
         state.decide(hypothesis_id, approved=False, note=note)
         return RedirectResponse("/", status_code=303)
+
+    @app.post("/config/{config_id}/approve")
+    def approve_config(config_id: str) -> RedirectResponse:
+        state.decide_config(config_id, approved=True)
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/config/{config_id}/reject")
+    def reject_config(config_id: str, note: str = Form("")) -> RedirectResponse:
+        state.decide_config(config_id, approved=False, note=note)
+        return RedirectResponse("/", status_code=303)
+
+    @app.get("/api/config-proposals")
+    def api_config_proposals() -> JSONResponse:
+        """Machine-readable view of pending/decided config proposals."""
+        snap = state.snapshot()
+        proposals = []
+        for cid in snap.get("config_order", []):
+            config = snap.get("pending_configs", {}).get(cid)
+            if config is None:
+                continue
+            proposals.append(
+                {
+                    "config_id": cid,
+                    "task_id": config.task_id,
+                    "decision": snap.get("config_decisions", {}).get(cid, "pending"),
+                    "dataset": config.dataset_path,
+                    "description": config.source_description,
+                    "fields": [
+                        {"field": name, "value": value, "note": config.note_for(name)}
+                        for name, value in config.flat_fields()
+                    ],
+                }
+            )
+        return JSONResponse({"proposals": proposals})
 
     @app.get("/mode")
     def mode() -> JSONResponse:

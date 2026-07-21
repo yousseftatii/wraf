@@ -1,7 +1,44 @@
+# Python
 __pycache__/
 *.pyc
-.env
+*.pyo
 .venv/
+venv/
+
+# Secrets & local environment (never commit real keys — see .env.example)
+.env
+.env.local
+
+# Runtime workspace: logs, run outputs, ledger, chroma index, reports
 wraf_workspace/
-data/*.h5
-_external/
+
+# Datasets & model weights — never commit; supply these locally.
+# The directory structure and PLACE_*.md placeholders ARE tracked (below).
+*.h5
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Vendored WavesFM repo: keep only the placeholder, ignore the real repo contents.
+/_external/wavesfm/wavesfm-main/*
+!/_external/wavesfm/wavesfm-main/PLACE_WAVESFM_HERE.md
+
+# Raw dataset trees under _external/datasets (raw recordings, rml22/, rfs/, staging).
+/_external/datasets/*/
+
+# Personal working/reporting artifacts — not part of the public repo.
+/looptesting/
+/benchmarking/
+*_summary.md
+WRAF_v*_summary.md
+COMPARISON_CAVEATS.md
+RUN_PLAN.md
+wraf_snapshot_*.txt
+
+# OS / editor cruft
+.DS_Store
+*.tmp
+
+# Claude Code personal/local settings
+.claude/settings.local.json

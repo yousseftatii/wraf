@@ -13,3 +13,6 @@ _external/
 Dockerfile
 docker-compose.yml
 wraf.ps1
+data/
+*.h5
+*.pth

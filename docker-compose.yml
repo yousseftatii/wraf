@@ -70,6 +70,29 @@ services:
               count: all
               capabilities: [gpu]
 
+  # --- One-off CLI tools (profile "tools"; not started by `up`) --------------
+  # Infer a draft task YAML from a dataset + one-liner, approved via the web UI:
+  #   docker compose run --rm --service-ports auto_config \
+  #     --description "classify wireless signal recordings" \
+  #     --dataset _external/datasets/rfs.h5
+  # then review/approve at http://localhost:7861/  (--service-ports is required:
+  # `compose run` does not publish ports by default).
+  auto_config:
+    profiles: ["tools"]
+    image: wraf:latest
+    build: .
+    entrypoint: ["python", "-m", "wraf.auto_config"]
+    env_file: .env
+    environment:
+      WRAF_UI_HOST: 0.0.0.0
+      WRAF_UI_PORT: "7861"
+    working_dir: /wraf
+    volumes:
+      - .:/wraf
+    ports:
+      - "7861:7861"
+    network_mode: bridge
+
   # --- Optional local Ollama sidecar -----------------------------------------
   # Uncomment to run Ollama inside compose instead of talking to Ollama Cloud.
   # Then set in your .env:

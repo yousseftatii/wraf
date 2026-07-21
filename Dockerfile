@@ -64,6 +64,12 @@ ENV PATH="/opt/venv/bin:$PATH"
 # Task selection, dataset paths, metric, and baselines come from the task YAML
 # (wraf/tasks/<task>.yaml) — never from env vars. WRAF_RAW_DATA_PATH is an
 # optional override of the YAML's data.raw_path for container-internal mounts.
+#
+# WRAF_OLLAMA_API_KEY is deliberately NOT set here: a credential must never be
+# baked into an image layer (docker history would carry it), and even an EMPTY
+# baked value breaks runtime config — python-dotenv refuses to override any
+# env var that already exists, so a baked "" silently blocks the .env key.
+# Supply it at runtime via --env-file .env (or compose env_file).
 ENV WRAF_REPO_PATH=/repo \
     WRAF_WORKSPACE=/wraf_workspace \
     WRAF_RAW_DATA_PATH=/raw_data/rml22 \
@@ -72,7 +78,6 @@ ENV WRAF_REPO_PATH=/repo \
     WRAF_DEVICE=cuda \
     WRAF_OLLAMA_MODEL=gpt-oss:120b \
     WRAF_OLLAMA_HOST=https://ollama.com \
-    WRAF_OLLAMA_API_KEY="" \
     WRAF_UI_HOST=0.0.0.0 \
     WRAF_UI_PORT=7860 \
     WRAF_OPEN_BROWSER=false \
